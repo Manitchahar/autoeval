@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 
 def utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 class ToolCall(BaseModel):
@@ -189,6 +189,8 @@ class JudgeCalibrationMeta(BaseModel):
     held_out_tpr: float | None = None
     held_out_tnr: float | None = None
     held_out_n: int = 0
+    held_out_n_fail: int = 0
+    held_out_n_pass: int = 0
     tune_n: int = 0
     total_labels: int = 0
     rubric_version: int = 1

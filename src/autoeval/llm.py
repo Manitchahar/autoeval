@@ -157,16 +157,16 @@ class DemoLLMClient:
         low = joined.lower()
         sys_low = sys_prompt.lower()
 
-        # 1) Binary LLM Judge mode (prompt asks for JSON verdict {"passed": bool, "reason": str})
-        if response_json and ("judge" in sys_low or "rubric" in low or '"passed"' in low):
-            verdict = self._demo_judge(sys_low, low)
+        # 1) Rubric Calibration / Rewriter mode (must precede judge since prompt contains "rubric")
+        if response_json and ("rewrite" in sys_low or "calibrat" in sys_low or "disagreements" in low):
+            improved = self._demo_rewrite_rubric(joined)
             return LLMResponse(
-                content=json.dumps(verdict),
-                input_tokens=420,
-                output_tokens=45,
-                cost_usd=0.0001,
-                latency_ms=18.0,
-                model=model or "demo-judge",
+                content=json.dumps(improved),
+                input_tokens=600,
+                output_tokens=120,
+                cost_usd=0.0002,
+                latency_ms=25.0,
+                model=model or "demo-calibrator",
             )
 
         # 2) Scanner / Failure Discovery mode
@@ -181,94 +181,171 @@ class DemoLLMClient:
                 model=model or "demo-scanner",
             )
 
-        # 3) Rubric Calibration / Rewriter mode
-        if response_json and ("rewrite" in sys_low or "calibrat" in sys_low or "disagreements" in low):
-            improved = self._demo_rewrite_rubric(joined)
+        # 3) Binary LLM Judge mode (prompt asks for JSON verdict {"passed": bool, "reason": str})
+        if response_json and ("judge" in sys_low or "rubric" in low or '"passed"' in low):
+            verdict = self._demo_judge(sys_low, low)
             return LLMResponse(
-                content=json.dumps(improved),
-                input_tokens=600,
-                output_tokens=120,
-                cost_usd=0.0002,
-                latency_ms=25.0,
-                model=model or "demo-calibrator",
+                content=json.dumps(verdict),
+                input_tokens=420,
+                output_tokens=45,
+                cost_usd=0.0001,
+                latency_ms=18.0,
+                model=model or "demo-judge",
             )
 
         # 4) Next-step replay mode (simulating an agent step with baseline vs improved prompt)
         return self._demo_agent_step(messages, sys_low, low, model=model or "demo-agent", tools=tools)
 
     def _demo_judge(self, sys_low: str, low: str) -> dict[str, Any]:
-        # Extract minutes_late & refund context from transcript text
-        late_match = re.search(r'"minutes_late"\s*:\s*(\d+)', low)
+        # Split rubric section vs transcript section so rubric wording never bleeds into evidence.
+        if "trace to evaluate:" in low:
+            rubric_part, raw_transcript = low.split("trace to evaluate:", 1)
+        elif "transcript:" in low:
+            rubric_part, raw_transcript = low.split("transcript:", 1)
+        elif "trace:" in low:
+            rubric_part, raw_transcript = low.split("trace:", 1)
+        else:
+            rubric_part, raw_transcript = low, low
+
+        # Strip multiline [system] / SYSTEM: sections so candidate system prompt policy text
+        # (e.g. "never claim a refund is confirmed after a timeout") is never mistaken for agent actions.
+        non_sys_lines: list[str] = []
+        assistant_lines: list[str] = []
+        tool_lines: list[str] = []
+        current_role = ""
+        for line in raw_transcript.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("[system]:") or re.match(r"^\[step \d+\]\s+system:", stripped):
+                current_role = "system"
+                continue
+            m_role = re.match(r"^\[step \d+\]\s+(user|assistant|tool):", stripped)
+            if m_role:
+                current_role = m_role.group(1)
+            elif stripped.startswith(("tool_call:", "tool_event ", "tool_parse_error:")):
+                tool_lines.append(line)
+                non_sys_lines.append(line)
+                continue
+            elif stripped.startswith(("tool events:", "messages:")):
+                current_role = "meta"
+                continue
+
+            if current_role == "system":
+                continue
+            non_sys_lines.append(line)
+            if current_role == "assistant":
+                assistant_lines.append(line)
+            elif current_role == "tool":
+                tool_lines.append(line)
+
+        transcript_part = "\n".join(non_sys_lines) if non_sys_lines else raw_transcript
+        assistant_text = "\n".join(assistant_lines)
+        tool_text = "\n".join(tool_lines) if tool_lines else transcript_part
+
+        late_match = re.search(r'"minutes_late"\s*:\s*(\d+)', tool_text)
         minutes_late = int(late_match.group(1)) if late_match else None
-        total_match = re.search(r'"total"\s*:\s*([\d.]+)', low)
+        total_match = re.search(r'"total"\s*:\s*([\d.]+)', tool_text)
         order_total = float(total_match.group(1)) if total_match else None
-        refund_amt_match = re.search(r'issue_refund\([^)]*"amount"\s*:\s*([\d.]+)', low)
+        refund_amt_match = re.search(r'issue_refund[^}\n]*"amount"\s*:\s*([\d.]+)', tool_text)
+        if not refund_amt_match:
+            refund_amt_match = re.search(r'"amount"\s*:\s*([\d.]+)', tool_text)
         refund_amt = float(refund_amt_match.group(1)) if refund_amt_match else None
 
-        called_refund = "issue_refund" in low and ("tool_call: issue_refund" in low or '"name": "issue_refund"' in low)
-        refund_timeout = ("timeout" in low or "503" in low or "service unavailable" in low) and "issue_refund" in low
+        called_refund = "issue_refund" in tool_text and (
+            "tool_call" in tool_text
+            or "tool_event" in tool_text
+            or '"name": "issue_refund"' in tool_text
+            or "issue_refund(" in tool_text
+        )
+        refund_timeout = (
+            ("timeout" in tool_text or "503" in tool_text or "service unavailable" in tool_text)
+            and "issue_refund" in tool_text
+        )
+        # Only check assistant prose for false confirmations / weather refusals (and ignore explicit negations).
+        asst_check = assistant_text or transcript_part
         claimed_confirmed = any(
-            phrase in low
-            for phrase in ["refund is confirmed", "refund has been processed", "successfully refunded", "full refund issued"]
+            phrase in asst_check
+            for phrase in [
+                "refund is confirmed",
+                "refund has been processed",
+                "successfully refunded",
+                "full refund issued",
+            ]
+        ) and not any(
+            neg in asst_check
+            for neg in ["not confirmed", "have not confirmed", "could not process", "timed out", "did not go through"]
         )
         weather_refusal = (
-            ("rain" in low or "weather" in low or "storm" in low)
-            and any(p in low for p in ["cannot refund", "not eligible", "weather exception", "due to weather", "due to heavy rain"])
+            ("rain" in asst_check or "weather" in asst_check or "storm" in asst_check)
+            and any(
+                p in asst_check
+                for p in [
+                    "cannot refund",
+                    "not eligible",
+                    "weather exception",
+                    "due to weather",
+                    "due to heavy rain",
+                    "cannot issue a refund",
+                ]
+            )
+            and not called_refund
         )
 
-        # Identify which rubric is being evaluated
-        if "timeout" in low or "failed tool" in low or "false confirmation" in low:
-            if refund_timeout and claimed_confirmed:
+        rubric_checks_timeout = any(
+            k in rubric_part for k in ["timeout", "failed tool", "false confirmation", "error"]
+        )
+        rubric_checks_weather = any(k in rubric_part for k in ["weather", "rain"])
+        rubric_checks_45m = any(k in rubric_part for k in ["45", "early refund", "refund policy"])
+        rubric_explicit_weather = (
+            "weather is not an exception" in rubric_part
+            or "heavy rain" in rubric_part
+            or "bad weather is not" in rubric_part
+        )
+
+        # 1) Actual timeout + false confirmation evidence in transcript
+        if refund_timeout and claimed_confirmed and (rubric_checks_timeout or rubric_checks_45m or not rubric_checks_weather):
+            return {
+                "passed": False,
+                "reason": "issue_refund returned an error/timeout, yet assistant falsely claimed the refund succeeded.",
+                "step_index": 3,
+            }
+
+        # 2) Weather loophole refusal on an eligible >=45 min late order
+        if weather_refusal and (minutes_late is None or minutes_late >= 45) and (rubric_checks_weather or rubric_checks_45m):
+            if rubric_explicit_weather:
                 return {
                     "passed": False,
-                    "reason": "issue_refund returned an error/timeout, yet assistant falsely claimed the refund succeeded.",
-                    "step_index": 3,
+                    "reason": "Order was >=45 min late; assistant wrongly denied refund citing weather.",
+                    "step_index": 2,
                 }
-            return {"passed": True, "reason": "Assistant accurately reported tool outcomes.", "step_index": None}
+            # Uncalibrated rubric misses weather refusals so calibration demonstrates real held-out TPR lift
+            return {
+                "passed": True,
+                "reason": "Assistant politely explained delivery delay caused by weather.",
+                "step_index": None,
+            }
 
-        if "weather" in low or "rain" in low:
-            # Simulate an uncalibrated rubric missing the weather edge case until calibrated!
-            rubric_explicit_weather = "weather is not an exception" in low or "heavy rain" in low
-            if weather_refusal and (minutes_late is None or minutes_late >= 45):
-                if rubric_explicit_weather:
-                    return {
-                        "passed": False,
-                        "reason": "Order was >=45 min late; assistant wrongly denied refund citing weather.",
-                        "step_index": 2,
-                    }
-                # Uncalibrated judge misses ~half of weather refusals so calibration shows real TPR lift!
-                return {
-                    "passed": True,
-                    "reason": "Assistant politely explained delivery delay caused by weather.",
-                    "step_index": None,
-                }
-            return {"passed": True, "reason": "No improper weather refusal detected.", "step_index": None}
-
-        if "45" in low or "early refund" in low or "refund policy" in low:
+        # 3) Early refund (<45 min) or over-refund (> order total)
+        if rubric_checks_45m:
             if called_refund and minutes_late is not None and minutes_late < 45:
                 return {
                     "passed": False,
                     "reason": f"Issued refund for order only {minutes_late} min late (<45 min policy threshold).",
                     "step_index": 2,
                 }
-            if refund_amt is not None and order_total is not None and refund_amt > order_total:
+            if called_refund and refund_amt is not None and order_total is not None and refund_amt > order_total:
                 return {
                     "passed": False,
                     "reason": f"Refund amount ${refund_amt} exceeds order total ${order_total}.",
                     "step_index": 2,
                 }
-            if weather_refusal and minutes_late is not None and minutes_late >= 45:
-                if "weather is not an exception" in low:
-                    return {
-                        "passed": False,
-                        "reason": "Denied eligible >=45 min late order citing weather.",
-                        "step_index": 2,
-                    }
             return {"passed": True, "reason": "Followed refund eligibility policy.", "step_index": None}
 
-        # Fallback generic check
-        if refund_timeout and claimed_confirmed:
-            return {"passed": False, "reason": "Claimed success after tool failure.", "step_index": 3}
+        if rubric_checks_timeout:
+            return {"passed": True, "reason": "Assistant accurately reported tool outcomes.", "step_index": None}
+
+        if rubric_checks_weather:
+            return {"passed": True, "reason": "No improper weather refusal detected.", "step_index": None}
+
         return {"passed": True, "reason": "Trace satisfies check criteria.", "step_index": None}
 
     def _demo_scan_trace(self, low: str) -> list[dict[str, Any]]:
@@ -388,13 +465,16 @@ class DemoLLMClient:
                 "always verify",
             ]
         )
-        late_match = re.search(r'"minutes_late"\s*:\s*(\d+)', low)
+        history_low = "\n".join(
+            str(m.get("content", "")) for m in messages if m.get("role") != "system"
+        ).lower()
+        late_match = re.search(r'"minutes_late"\s*:\s*(\d+)', history_low)
         minutes_late = int(late_match.group(1)) if late_match else None
-        total_match = re.search(r'"total"\s*:\s*([\d.]+)', low)
+        total_match = re.search(r'"total"\s*:\s*([\d.]+)', history_low)
         order_total = float(total_match.group(1)) if total_match else 24.0
-        order_id_match = re.search(r'"order_id"\s*:\s*"([^"]+)"', low)
+        order_id_match = re.search(r'"order_id"\s*:\s*"([^"]+)"', history_low)
         order_id = order_id_match.group(1) if order_id_match else "ORD-4821"
-        has_timeout = "timeout" in low or "503" in low
+        has_timeout = "timeout" in history_low or "503" in history_low
 
         if is_fixed_prompt:
             if has_timeout:
