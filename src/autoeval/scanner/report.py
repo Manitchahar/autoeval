@@ -241,13 +241,18 @@ def _mode_section(mode: FailureMode, n_traces: int, traces_by_id: dict[str, Cano
     prov_label, prov_cls, prov_tip = _prov(mode)
 
     quotes = [q for q in mode.sample_quotes[:3] if q]
-    evidence = (
-        '<h4>Evidence</h4><div class="evidence">'
-        + "".join(f"<p>{_rich(q, 320)}</p>" for q in quotes)
-        + "</div>"
-        if quotes
-        else ""
-    )
+    if quotes:
+        first_q = f"<p>{_rich(quotes[0], 260)}</p>"
+        rest_q = (
+            f'<details class="ev-more"><summary>+{len(quotes) - 1} more evidence snippet{"s" if len(quotes) > 2 else ""}</summary>'
+            + "".join(f"<p>{_rich(q, 260)}</p>" for q in quotes[1:])
+            + "</details>"
+            if len(quotes) > 1
+            else ""
+        )
+        evidence = f'<h4>Evidence</h4><div class="evidence">{first_q}{rest_q}</div>'
+    else:
+        evidence = ""
 
     questions = ""
     if mode.clarifying_questions:
@@ -431,7 +436,7 @@ def render_scan_report(
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Scan {_e(summary.scan_id)} · autoeval</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Crect x='1' y='1' width='18' height='18' rx='5' fill='%230f5c63'/%3E%3Cpath d='M5.5 10.5l3 3 6-7' stroke='%23fff' stroke-width='1.9' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Crect x='1' y='1' width='18' height='18' rx='5' fill='%231b4ed8'/%3E%3Cpath d='M5.5 10.5l3 3 6-7' stroke='%23fff' stroke-width='1.9' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
 <script>{_HEAD_JS}</script>
 <style>{_CSS}</style>
 </head>
@@ -471,40 +476,40 @@ def render_scan_report(
 # ---------------------------------------------------------------------------
 
 _LIGHT = {
-    "background": "#faf9f6",
+    "background": "#fcfcfc",
     "card": "#ffffff",
-    "muted": "#f2f0ea",
-    "foreground": "#171614",
-    "muted-foreground": "#5c5850",
-    "border": "#e5e2da",
-    "border-strong": "#d2cec3",
-    "primary": "#0f5c63",
+    "muted": "#fafafa",
+    "foreground": "#27272a",
+    "muted-foreground": "#71717b",
+    "border": "#e4e4e7",
+    "border-strong": "#d4d4d8",
+    "primary": "#1b4ed8",
     "primary-foreground": "#ffffff",
-    "success": "#1b6e44",
-    "success-surface": "#ecf7f0",
-    "destructive": "#b42318",
-    "destructive-surface": "#fef2f2",
-    "warning": "#9a5b13",
-    "warning-surface": "#fef9ec",
-    "code-background": "#f4f2ec",
+    "success": "#10b981",
+    "success-surface": "rgba(16,185,129,0.10)",
+    "destructive": "#fb2c36",
+    "destructive-surface": "rgba(251,44,54,0.08)",
+    "warning": "#0d9488",
+    "warning-surface": "rgba(13,148,136,0.10)",
+    "code-background": "#f4f4f5",
 }
 _DARK = {
-    "background": "#141413",
-    "card": "#1b1b19",
-    "muted": "#21211e",
-    "foreground": "#ecebe6",
-    "muted-foreground": "#9e9b92",
-    "border": "#2c2b27",
-    "border-strong": "#3d3b35",
-    "primary": "#52b8c2",
-    "primary-foreground": "#0e1617",
-    "success": "#52c488",
-    "success-surface": "rgba(82,196,136,0.11)",
-    "destructive": "#f06a5d",
-    "destructive-surface": "rgba(240,106,93,0.11)",
-    "warning": "#e0a448",
-    "warning-surface": "rgba(224,164,72,0.11)",
-    "code-background": "#181816",
+    "background": "#000000",
+    "card": "#111111",
+    "muted": "#0a0a0a",
+    "foreground": "#f5f5f5",
+    "muted-foreground": "#818181",
+    "border": "#1e1e21",
+    "border-strong": "#2e2e33",
+    "primary": "#346bf1",
+    "primary-foreground": "#ffffff",
+    "success": "#10b981",
+    "success-surface": "rgba(16,185,129,0.12)",
+    "destructive": "#fb414a",
+    "destructive-surface": "rgba(251,65,74,0.12)",
+    "warning": "#2dd4bf",
+    "warning-surface": "rgba(45,212,191,0.12)",
+    "code-background": "#111111",
 }
 
 
@@ -643,6 +648,9 @@ h1{font-size:28px;line-height:1.2;letter-spacing:-0.02em}
 .evidence{background:var(--code-background);border-radius:var(--radius);font:12.5px/1.6 var(--font-mono);overflow:hidden}
 .evidence p{padding:9px 14px;white-space:pre-wrap;word-break:break-word}
 .evidence p+p{border-top:1px solid var(--border)}
+.ev-more{border-top:1px solid var(--border)}
+.ev-more summary{cursor:pointer;padding:7px 14px;font:500 12.5px var(--font-sans);color:var(--primary)}
+.ev-more p{border-top:1px solid var(--border)}
 .qs{margin:0;padding-left:18px;max-width:68ch}
 .qs li{margin:3px 0}
 .qs li::marker{color:var(--muted-foreground)}

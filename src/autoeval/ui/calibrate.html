@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Calibrate · autoeval</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Crect x='1' y='1' width='18' height='18' rx='5' fill='%230f5c63'/%3E%3Cpath d='M5.5 10.5l3 3 6-7' stroke='%23fff' stroke-width='1.9' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Crect x='1' y='1' width='18' height='18' rx='5' fill='%231b4ed8'/%3E%3Cpath d='M5.5 10.5l3 3 6-7' stroke='%23fff' stroke-width='1.9' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
 <script>
 (function () {
   var t = new URLSearchParams(location.search).get("theme");
@@ -15,51 +15,51 @@
 <style>
 :root,
 :root[data-theme="light"] {
-  --background: #faf9f6;
+  --background: #fcfcfc;
   --card: #ffffff;
-  --muted: #f2f0ea;
-  --foreground: #171614;
-  --muted-foreground: #5c5850;
-  --border: #e5e2da;
-  --border-strong: #d2cec3;
-  --primary: #0f5c63;
+  --muted: #fafafa;
+  --foreground: #27272a;
+  --muted-foreground: #71717b;
+  --border: #e4e4e7;
+  --border-strong: #d4d4d8;
+  --primary: #1b4ed8;
   --primary-foreground: #ffffff;
-  --primary-surface: #e7f0f0;
-  --success: #1b6e44;
-  --success-surface: #ecf7f0;
-  --destructive: #b42318;
-  --destructive-surface: #fef2f2;
-  --warning: #9a5b13;
-  --warning-surface: #fef9ec;
-  --code-background: #f4f2ec;
-  --hover: #f6f4ef;
-  --shadow: 0 1px 2px rgba(23, 22, 20, 0.04), 0 8px 24px rgba(23, 22, 20, 0.08);
+  --primary-surface: rgba(27, 78, 216, 0.08);
+  --success: #10b981;
+  --success-surface: rgba(16, 185, 129, 0.1);
+  --destructive: #fb2c36;
+  --destructive-surface: rgba(251, 44, 54, 0.08);
+  --warning: #d97706;
+  --warning-surface: rgba(254, 154, 0, 0.1);
+  --code-background: #f4f4f5;
+  --hover: #f4f4f5;
+  --shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 8px 24px rgba(0, 0, 0, 0.06);
   color-scheme: light;
 }
 :root[data-theme="dark"] {
-  --background: #141413;
-  --card: #1b1b19;
-  --muted: #21211e;
-  --foreground: #ecebe6;
-  --muted-foreground: #9e9b92;
-  --border: #2c2b27;
-  --border-strong: #3d3b35;
-  --primary: #52b8c2;
-  --primary-foreground: #0e1617;
-  --primary-surface: rgba(82, 184, 194, 0.11);
-  --success: #52c488;
-  --success-surface: rgba(82, 196, 136, 0.11);
-  --destructive: #f06a5d;
-  --destructive-surface: rgba(240, 106, 93, 0.11);
-  --warning: #e0a448;
-  --warning-surface: rgba(224, 164, 72, 0.11);
-  --code-background: #181816;
-  --hover: #1f1f1c;
-  --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 10px 28px rgba(0, 0, 0, 0.35);
+  --background: #000000;
+  --card: #111111;
+  --muted: #0a0a0a;
+  --foreground: #f5f5f5;
+  --muted-foreground: #818181;
+  --border: #1e1e21;
+  --border-strong: #2e2e33;
+  --primary: #346bf1;
+  --primary-foreground: #ffffff;
+  --primary-surface: rgba(52, 107, 241, 0.14);
+  --success: #10b981;
+  --success-surface: rgba(16, 185, 129, 0.12);
+  --destructive: #fb414a;
+  --destructive-surface: rgba(251, 65, 74, 0.12);
+  --warning: #fe9a00;
+  --warning-surface: rgba(254, 154, 0, 0.12);
+  --code-background: #111111;
+  --hover: #161618;
+  --shadow: 0 1px 2px rgba(0, 0, 0, 0.45), 0 10px 28px rgba(0, 0, 0, 0.55);
   color-scheme: dark;
 }
 :root {
-  --radius: 6px;
+  --radius: 0.625rem;
   --font-sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
   --font-mono: ui-monospace, "Cascadia Code", "JetBrains Mono", "SFMono-Regular", Consolas, monospace;
 }
@@ -921,9 +921,14 @@ function calibrateHTML(st) {
       <span class="chg ${cls}">${d == null ? "n/a" : (d > 0 ? "+" : "") + d.toFixed(0) + " pts"}</span></div></div>`;
   };
   const improved = !!p.improved_on_held_out;
+  const fullRat = String(p.rationale || "—").trim();
+  const shortRat = fullRat.length > 150 ? fullRat.slice(0, 148).trimEnd() + "…" : fullRat;
+  const ratBlock = fullRat.length > 150
+    ? `<div class="rationale">${esc(shortRat)}</div><details style="margin-top:6px"><summary style="cursor:pointer;font-size:12.5px;color:var(--primary);font-weight:500">Show full rationale</summary><div class="rationale" style="margin-top:6px;color:var(--muted-foreground)">${esc(fullRat)}</div></details>`
+    : `<div class="rationale">${esc(fullRat)}</div>`;
   return `<section class="band fade">${head}
     <div class="deltas">${lift("Held-out TPR", "tpr")}${lift("Held-out TNR", "tnr")}
-      <div><div class="cell-l">Rationale · ${p.tune_disagreements_used ?? "?"} Tune disagreements, validated on ${p.held_out_n ?? "?"} Held-Out</div><div class="rationale">${esc(p.rationale || "—")}</div></div></div>
+      <div><div class="cell-l">Summary · ${p.tune_disagreements_used ?? "?"} Tune → ${p.held_out_n ?? "?"} Held-Out</div>${ratBlock}</div></div>
     <div class="diff-box">
       <div class="diff-h"><span>checks.yaml</span><span>/</span><b>${esc(p.check_id || S.checkId)}.rubric</b>
         <div class="right">${S.editing ? "" : `<div class="minitabs" role="group" aria-label="Diff view"><button data-diff="unified" aria-pressed="${S.diffMode === "unified"}">Unified</button><button data-diff="split" aria-pressed="${S.diffMode === "split"}">Side by side</button></div>`}
