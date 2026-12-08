@@ -96,10 +96,24 @@ class OpenAICompatLLMClient:
 
         url = self.cfg.base_url.rstrip("/") + "/chat/completions"
         t0 = time.perf_counter()
-        with httpx.Client(timeout=60.0) as client:
-            resp = client.post(url, headers=headers, json=payload)
-            resp.raise_for_status()
-            data = resp.json()
+        data: dict[str, Any] | None = None
+        with httpx.Client(timeout=35.0) as client:
+            for attempt in range(3):
+                resp = client.post(url, headers=headers, json=payload)
+                if resp.status_code == 400 and "response_format" in payload:
+                    payload = {k: v for k, v in payload.items() if k != "response_format"}
+                    resp = client.post(url, headers=headers, json=payload)
+                if resp.status_code == 400 and "tools" in payload:
+                    payload = {k: v for k, v in payload.items() if k != "tools"}
+                    resp = client.post(url, headers=headers, json=payload)
+                if resp.status_code in (429, 500, 502, 503, 504) and attempt < 2:
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                resp.raise_for_status()
+                data = resp.json()
+                break
+        if data is None:
+            raise RuntimeError(f"LLM API request failed after retries: {url}")
         latency_ms = (time.perf_counter() - t0) * 1000.0
 
         choice = data["choices"][0]["message"]

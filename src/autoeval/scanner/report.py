@@ -1,7 +1,13 @@
 """Static, self-contained HTML scan report (`.autoeval/reports/scan_latest.html`).
 
-Zero external assets: inline CSS + a few lines of vanilla JS, safe to open
-offline, attach to a PR, or archive. Only redacted trace content is rendered.
+Zero external assets: inline CSS, inline SVG and a few lines of vanilla JS, so
+the file is safe to open offline, attach to a PR, or archive. Only redacted
+trace content is rendered.
+
+Visual system: a single-column editorial sheet on warm paper (light) or
+charcoal (dark), hairline dividers instead of cards, system type, and one
+restrained slate-teal accent. Light/dark follows the OS, `?theme=light|dark`,
+or the in-page toggle.
 """
 
 from __future__ import annotations
@@ -16,14 +22,16 @@ from typing import Any
 from autoeval.models import CanonicalTrace, FailureMode, ScanSummary
 
 _SEV_RANK = {"high": 0, "medium": 1, "low": 2}
+# source -> (label, css class, tooltip)
 _PROVENANCE = {
-    "deterministic": ("CODE", "code", "Found by $0 deterministic Python detectors"),
-    "llm": ("LLM", "llm", "Found by LLM failure discovery on redacted traces"),
-    "mixed": ("CODE + LLM", "mixed", "Confirmed by both deterministic detectors and LLM discovery"),
+    "deterministic": ("code", "code", "Found by $0 deterministic Python detectors"),
+    "llm": ("llm", "llm", "Found by LLM failure discovery on redacted traces"),
+    "mixed": ("code + llm", "mixed", "Confirmed by both deterministic detectors and LLM discovery"),
 }
 _PII_RE = re.compile(r"&lt;([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*_\d+)&gt;")
 _MAX_EXCERPTS = 3
 _MAX_TEXT = 900
+_CHART_LABEL_CHARS = 46
 
 
 def _e(value: Any) -> str:
@@ -45,6 +53,19 @@ def _json_inline(value: Any, limit: int = 220) -> str:
     return _rich(s, limit)
 
 
+def _args_inline(value: Any, limit: int = 220) -> str:
+    """Render tool arguments as a call signature: ``order_id="ORD-1", amount=29.5``."""
+    if isinstance(value, dict):
+        parts = []
+        for k, v in value.items():
+            try:
+                parts.append(f"{k}={json.dumps(v, ensure_ascii=False, default=str)}")
+            except (TypeError, ValueError):
+                parts.append(f"{k}={v}")
+        return _rich(", ".join(parts), limit)
+    return _json_inline(value, limit)
+
+
 def _pct(n: float, d: float) -> float:
     return 0.0 if not d else max(0.0, min(100.0, 100.0 * n / d))
 
@@ -60,14 +81,59 @@ def _usd(v: float) -> str:
     return f"${v:.4f}" if 0 < v < 0.01 else f"${v:.2f}"
 
 
+def _plural(n: int, word: str) -> str:
+    return f"{n:,} {word}{'' if n == 1 else 's'}"
+
+
 def _rank_modes(modes: list[FailureMode]) -> list[FailureMode]:
     live = [m for m in modes if m.status not in ("dropped", "merged")]
     return sorted(live, key=lambda m: (_SEV_RANK.get(m.severity, 3), -len(set(m.trace_ids)), m.name))
 
 
+def _prov(mode: FailureMode) -> tuple[str, str, str]:
+    return _PROVENANCE.get(mode.source, (str(mode.source), "code", ""))
+
+
+# ---------------------------------------------------------------------------
+# Icons (16px, stroke 1.6)
+# ---------------------------------------------------------------------------
+
+_ICON_PATHS = {
+    "chev": '<path d="m9 6 6 6-6 6"/>',
+    "arrow": '<path d="M5 12h14M13 6l6 6-6 6"/>',
+    "contrast": '<circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 1 0 16z" fill="currentColor" stroke="none"/>',
+}
+
+
+def _icon(name: str, cls: str = "") -> str:
+    return (
+        f'<svg class="i {cls}" viewBox="0 0 24 24" aria-hidden="true">{_ICON_PATHS[name]}</svg>'
+    )
+
+
+_MARK = (
+    '<svg class="mark" viewBox="0 0 20 20" aria-hidden="true">'
+    '<rect x="1" y="1" width="18" height="18" rx="5" fill="var(--foreground)"/>'
+    '<path d="M5.5 10.5l3 3 6-7" stroke="var(--background)" stroke-width="1.9" fill="none" '
+    'stroke-linecap="round" stroke-linejoin="round"/></svg>'
+)
+
+
 # ---------------------------------------------------------------------------
 # Trace excerpts
 # ---------------------------------------------------------------------------
+
+
+def _row(role: str, step: int | None, body: str, *, code: bool = False, err: bool = False) -> str:
+    ccls = "ex-c code" if code else "ex-c"
+    rcls = f"ex-r r-{_e(role)}"
+    if err:
+        ccls += " err"
+        rcls += " err"
+    return (
+        f'<div class="ex-row"><span class="ex-step">{_e(step if step is not None else "–")}</span>'
+        f'<span class="{rcls}">{_e(role)}</span><div class="{ccls}">{body}</div></div>'
+    )
 
 
 def _excerpt(trace: CanonicalTrace) -> str:
@@ -86,16 +152,14 @@ def _excerpt(trace: CanonicalTrace) -> str:
             if ev is not None:
                 shown.add(id(ev))
             err = bool(ev and ev.is_error)
-            rows.append(_row("result" if not err else "error", m.step_index, _rich(m.content, 400), code=True, err=err))
+            rows.append(_row("error" if err else "result", m.step_index, _rich(m.content, 400), code=True, err=err))
             continue
         if m.content:
             rows.append(_row(m.role, m.step_index, _rich(m.content)))
         elif m.role == "assistant" and not m.tool_calls:
-            rows.append(_row(m.role, m.step_index, '<span class="faint">(empty response)</span>'))
+            rows.append(_row(m.role, m.step_index, '<span class="faint">Empty response</span>'))
         for tc in m.tool_calls:
-            rows.append(
-                _row("call", m.step_index, f'<b>{_e(tc.name)}</b>({_json_inline(tc.arguments)})', code=True)
-            )
+            rows.append(_row("call", m.step_index, f"<b>{_e(tc.name)}</b>({_args_inline(tc.arguments)})", code=True))
             ev = by_call.get(tc.id)
             if ev is None:
                 ev = next(
@@ -116,27 +180,21 @@ def _excerpt(trace: CanonicalTrace) -> str:
             rows.append(_row(ev.name, ev.step_index, _rich(body, 400), code=True, err=ev.is_error))
 
     m = trace.metrics
+    tokens = m.total_tokens or (m.input_tokens + m.output_tokens)
     meta = [
-        f'<span class="mono">{_e(trace.trace_id)}</span>',
+        f'<span class="ex-id">{_e(trace.trace_id)}</span>',
         f"{m.total_latency_ms / 1000:.2f}s" if m.total_latency_ms else "",
-        f"{m.total_tokens or (m.input_tokens + m.output_tokens):,} tok" if (m.total_tokens or m.input_tokens) else "",
+        f"{tokens:,} tok" if tokens else "",
+        _e(m.model) if m.model else "",
         f'<span class="pii-n">{trace.pii_redacted_count} PII redacted</span>' if trace.pii_redacted_count else "",
         '<span class="cap ok">replay-ready</span>' if trace.capabilities.can_replay_step else '<span class="cap">eval-only</span>',
     ]
+    sep = '<span class="sep">·</span>'
+    empty = '<div class="faint">Empty trace.</div>'
     return (
-        f'<details class="excerpt"><summary><span class="chev">›</span>{" · ".join(x for x in meta if x)}</summary>'
-        f'<div class="ex-body">{"".join(rows) or "<div class=faint>Empty trace.</div>"}</div></details>'
-    )
-
-
-def _row(role: str, step: int | None, body: str, *, code: bool = False, err: bool = False) -> str:
-    cls = "ex-c code" if code else "ex-c"
-    if err:
-        cls += " err"
-    rcls = f"ex-r {_e(role)}" + (" err" if err else "")
-    return (
-        f'<div class="ex-row"><span class="ex-step">#{_e(step if step is not None else "–")}</span>'
-        f'<span class="{rcls}">{_e(role)}</span><div class="{cls}">{body}</div></div>'
+        f'<details class="excerpt"><summary>{_icon("chev", "chev")}'
+        f'<span class="ex-meta">{sep.join(x for x in meta if x)}</span></summary>'
+        f'<div class="ex-body">{"".join(rows) or empty}</div></details>'
     )
 
 
@@ -145,56 +203,94 @@ def _row(role: str, step: int | None, body: str, *, code: bool = False, err: boo
 # ---------------------------------------------------------------------------
 
 
-def _mode_card(idx: int, mode: FailureMode, n_traces: int, traces_by_id: dict[str, CanonicalTrace]) -> str:
+def _distribution_svg(modes: list[FailureMode], n_traces: int) -> str:
+    """Horizontal bar chart of failure modes ranked by affected trace count."""
+    ranked = sorted(modes, key=lambda m: (-len(set(m.trace_ids)), _SEV_RANK.get(m.severity, 3), m.name))
+    max_n = max((len(set(m.trace_ids)) for m in ranked), default=0) or 1
+    width, label_w, count_w, row_h, bar_h = 896, 340, 84, 32, 10
+    bar_x0 = label_w + 12
+    bar_w = width - bar_x0 - count_w
+    height = row_h * len(ranked) + 4
+    rows: list[str] = []
+    for i, m in enumerate(ranked):
+        n = len(set(m.trace_ids))
+        y = i * row_h + 2
+        cy = y + row_h / 2
+        _, cls, _ = _prov(m)
+        name = m.name if len(m.name) <= _CHART_LABEL_CHARS else m.name[: _CHART_LABEL_CHARS - 1].rstrip() + "…"
+        w = max(2.0, bar_w * n / max_n)
+        rows.append(
+            f'<g><title>{_e(m.name)} · {n} of {n_traces} traces</title>'
+            f'<text class="c-label" x="0" y="{cy + 4.5:.1f}">{_e(name)}</text>'
+            f'<rect class="c-track" x="{bar_x0}" y="{cy - bar_h / 2:.1f}" width="{bar_w}" height="{bar_h}" rx="2"/>'
+            f'<rect class="c-bar {cls}" x="{bar_x0}" y="{cy - bar_h / 2:.1f}" width="{w:.1f}" height="{bar_h}" rx="2"/>'
+            f'<text class="c-count" x="{width}" y="{cy + 4.5:.1f}" text-anchor="end">'
+            f'<tspan class="c-n">{n}</tspan> · {_pct(n, n_traces):.0f}%</text></g>'
+        )
+        if i:
+            rows.insert(-1, f'<line class="c-rule" x1="0" y1="{y}" x2="{width}" y2="{y}"/>')
+    return (
+        f'<svg class="chart" viewBox="0 0 {width} {height}" role="img" '
+        f'aria-label="Failure modes ranked by affected traces">{"".join(rows)}</svg>'
+    )
+
+
+def _mode_section(mode: FailureMode, n_traces: int, traces_by_id: dict[str, CanonicalTrace]) -> str:
     affected = sorted(set(mode.trace_ids))
     share = _pct(len(affected), n_traces)
-    prov_label, prov_cls, prov_tip = _PROVENANCE.get(mode.source, (mode.source.upper(), "code", ""))
-    quotes = "".join(f"<blockquote>{_rich(q, 320)}</blockquote>" for q in mode.sample_quotes[:3] if q)
+    prov_label, prov_cls, prov_tip = _prov(mode)
+
+    quotes = [q for q in mode.sample_quotes[:3] if q]
+    evidence = (
+        '<h4>Evidence</h4><div class="evidence">'
+        + "".join(f"<p>{_rich(q, 320)}</p>" for q in quotes)
+        + "</div>"
+        if quotes
+        else ""
+    )
+
     questions = ""
     if mode.clarifying_questions:
         items = []
         for q in mode.clarifying_questions[:3]:
             ans = mode.clarifying_answers.get(q)
-            items.append(
-                f"<li>{_e(q)}" + (f'<span class="ans">→ {_e(ans)}</span>' if ans else "") + "</li>"
-            )
-        questions = f'<div class="sub-h">Clarifying questions</div><ul class="qs">{"".join(items)}</ul>'
+            items.append(f"<li>{_e(q)}" + (f'<span class="ans">{_e(ans)}</span>' if ans else "") + "</li>")
+        questions = f'<h4>Clarifying questions</h4><ul class="qs">{"".join(items)}</ul>'
+
     picked = [traces_by_id[t] for t in affected if t in traces_by_id][:_MAX_EXCERPTS]
     excerpts = "".join(_excerpt(t) for t in picked)
     more = len(affected) - len(picked)
-    status = (
-        f'<span class="status {mode.status}">{_e(mode.status)}</span>' if mode.status != "pending" else ""
-    )
+    excerpt_block = ""
+    if excerpts:
+        more_line = (
+            f'<div class="more">{_plural(more, "more affected trace")} not shown</div>' if more > 0 else ""
+        )
+        excerpt_block = f'<h4>Redacted trace excerpts</h4><div class="excerpts">{excerpts}</div>{more_line}'
+
+    status = f'<span class="status s-{_e(mode.status)}">{_e(mode.status)}</span>' if mode.status != "pending" else ""
     suggested = (
-        f'<span class="kv"><span class="k">suggested check</span><span class="mono">{_e(mode.suggested_check_type)}</span></span>'
+        f'<span>suggested check <span class="mono">{_e(mode.suggested_check_type)}</span></span>'
         if mode.suggested_check_type
         else ""
     )
     return f"""
-<article class="mode sev-{_e(mode.severity)}" id="{_e(mode.mode_id)}">
-  <div class="mode-rank num">{idx:02d}</div>
-  <div class="mode-main">
-    <header class="mode-h">
-      <h3>{_e(mode.name)}</h3>
-      <div class="tags">
-        <span class="sev {_e(mode.severity)}">{_e(mode.severity.upper())}</span>
-        <span class="prov {prov_cls}" title="{_e(prov_tip)}">{_e(prov_label)}</span>{status}
-      </div>
-    </header>
-    <div class="freq">
-      <div class="bar"><i style="width:{share:.1f}%"></i></div>
-      <div class="freq-l num"><b>{len(affected)}</b> / {n_traces} traces <span class="faint">· {share:.0f}%</span></div>
+<article class="mode" id="{_e(mode.mode_id)}">
+  <header class="mode-h">
+    <h3>{_e(mode.name)}</h3>
+    <div class="badges">
+      <span class="prov {prov_cls}" title="{_e(prov_tip)}"><i></i>{_e(prov_label)}</span>
+      <span class="sev {_e(mode.severity)}">{_e(mode.severity)}</span>{status}
     </div>
-    <p class="desc">{_e(mode.description)}</p>
-    {f'<div class="sub-h">Evidence</div><div class="quotes">{quotes}</div>' if quotes else ""}
-    {questions}
-    <div class="mode-f">
-      <span class="kv"><span class="k">mode id</span><span class="mono">{_e(mode.mode_id)}</span></span>
-      {suggested}
-    </div>
-    {f'<div class="sub-h">Redacted trace excerpts</div><div class="excerpts">{excerpts}</div>' if excerpts else ""}
-    {f'<div class="more faint">+ {more} more affected trace{"s" if more != 1 else ""}</div>' if more > 0 else ""}
+  </header>
+  <div class="mode-stats">
+    <span class="count"><b>{len(affected)}</b> / {n_traces} · {share:.0f}%</span>
+    <span class="minibar" aria-hidden="true"><i class="{prov_cls}" style="width:{share:.1f}%"></i></span>
+    <span class="mono">{_e(mode.mode_id)}</span>{suggested}
   </div>
+  <p class="desc">{_e(mode.description)}</p>
+  {evidence}
+  {questions}
+  {excerpt_block}
 </article>"""
 
 
@@ -248,115 +344,121 @@ def render_scan_report(
     affected_all = {tid for m in modes for tid in m.trace_ids}
     spend_pct = _pct(summary.llm_cost_usd, summary.budget_usd)
     replay_pct = _pct(replay_ready, n_loaded)
+    over_budget = summary.llm_cost_usd > summary.budget_usd
 
-    kpis = [
-        ("Traces scanned", f"{n_traces:,}", f"{len(affected_all):,} with ≥1 failure" if modes else "no failures flagged"),
-        ("Failure modes", f"{len(modes):,}", f"{n_high} high severity" if modes else "—"),
-        ("Deterministic findings", f"{summary.deterministic_findings:,}", "$0 · Python detectors"),
-        ("LLM findings", f"{summary.llm_findings:,}", f"{_usd(summary.llm_cost_usd)} spent"),
-        ("PII fields redacted", f"{pii_total:,}", "before any LLM call"),
-    ]
-    kpi_html = "".join(
-        f'<div class="kpi"><div class="kpi-l">{_e(lbl)}</div><div class="kpi-v num">{_e(v)}</div>'
-        f'<div class="kpi-s">{_e(s)}</div></div>'
-        for lbl, v, s in kpis
+    title = f"{_plural(len(modes), 'failure mode')} across {_plural(n_traces, 'trace')}"
+    sep = '<span class="sep">·</span>'
+    meta = sep.join(
+        [
+            f"<span>{_e(_fmt_dt(summary.created_at))}</span>",
+            f'<span>harness: <b class="mono">{_e(summary.harness_used)}</b></span>',
+            f'<span><b>{_usd(summary.llm_cost_usd)}</b> / {_usd(summary.budget_usd)}</span>',
+            f"<span><b>{replay_ready}/{n_loaded}</b> replay-ready</span>",
+            f"<span><b>{pii_total:,}</b> PII redacted</span>",
+            f'<span class="mono">{_e(summary.scan_id)}</span>',
+        ]
     )
+
+    ledger_cells = [
+        ("Traces scanned", f"{n_traces:,}", f"{len(affected_all):,} with a failure" if modes else "none flagged"),
+        ("Failure modes", f"{len(modes):,}", f"{n_high} high severity" if modes else "—"),
+        ("Deterministic findings", f"{summary.deterministic_findings:,}", "$0 Python detectors"),
+        ("LLM findings", f"{summary.llm_findings:,}", f"{_usd(summary.llm_cost_usd)} spent"),
+        ("PII redacted", f"{pii_total:,}", "before any LLM call"),
+    ]
+    ledger = "".join(
+        f'<div class="cell"><div class="cell-l">{_e(lbl)}</div><div class="cell-v">{_e(v)}</div>'
+        f'<div class="cell-s">{_e(s)}</div></div>'
+        for lbl, v, s in ledger_cells
+    )
+
+    meters = f"""
+    <div class="meters">
+      <div class="meter">
+        <div class="meter-l"><span>Replay capability</span><span><b>{replay_ready}</b> / {n_loaded} replay-ready · {eval_only} eval-only</span></div>
+        <div class="track"><i class="ok" style="width:{replay_pct:.1f}%"></i></div>
+      </div>
+      <div class="meter">
+        <div class="meter-l"><span>LLM spend</span><span><b>{_usd(summary.llm_cost_usd)}</b> of {_usd(summary.budget_usd)} budget</span></div>
+        <div class="track"><i class="{"over" if over_budget else "spend"}" style="width:{spend_pct:.1f}%"></i></div>
+      </div>
+    </div>"""
 
     if modes:
-        modes_html = "".join(_mode_card(i + 1, m, n_traces, traces_by_id) for i, m in enumerate(modes))
-    else:
-        modes_html = (
-            '<div class="empty"><div class="empty-t">No failure modes found</div>'
-            "<p>Deterministic detectors and LLM discovery didn't flag anything in this sample. "
-            "Import more traces or add a policy file for sharper semantic checks.</p></div>"
+        present = {_prov(m)[1] for m in modes}
+        legend_items = [
+            ("code", "code · deterministic, reproducible"),
+            ("llm", "llm · semantic, from redacted traces"),
+            ("mixed", "code + llm"),
+        ]
+        legend = "".join(
+            f'<span><i class="sw {cls}"></i>{_e(txt)}</span>' for cls, txt in legend_items if cls in present
         )
+        distribution = f"""
+  <section class="sec">
+    <div class="sec-h"><h2>Distribution</h2><p>Failure modes ranked by affected traces.</p></div>
+    <div class="chart-wrap">{_distribution_svg(modes, n_traces)}</div>
+    <div class="legend">{legend}<span><span class="pii">&lt;EMAIL_1&gt;</span> PII replaced locally</span></div>
+    {meters}
+  </section>"""
+        modes_html = "".join(_mode_section(m, n_traces, traces_by_id) for m in modes)
+        modes_block = f"""
+  <section class="sec">
+    <div class="sec-h row"><div><h2>Failure modes</h2><p>Ordered by severity, then affected traces.</p></div>
+      <button class="btn" id="expand" type="button">Expand excerpts</button></div>
+    <div class="modes">{modes_html}</div>
+  </section>"""
+    else:
+        distribution = f'<section class="sec">{meters}</section>'
+        modes_block = """
+  <section class="sec empty">
+    <h2>No failure modes found</h2>
+    <p>Deterministic detectors and LLM discovery didn't flag anything in this sample.
+    Import more traces or add a policy file for sharper semantic checks.</p>
+  </section>"""
 
-    toc = "".join(
-        f'<a href="#{_e(m.mode_id)}"><span class="dot {_e(m.severity)}"></span><span class="toc-n">{_e(m.name)}</span>'
-        f'<span class="num faint">{len(set(m.trace_ids))}</span></a>'
-        for m in modes
-    )
+    arrow = _icon("arrow", "flow-arrow")
+    flow_steps = [
+        ("autoeval generate", "Turn accepted modes into a regression set and checks.yaml"),
+        ("autoeval calibrate", "Blind-label traces, measure judge TPR/TNR on held-out"),
+        ("autoeval replay --step", "Re-run the decision step on a new prompt: fixed, broke, flaky"),
+    ]
+    flow = arrow.join(f'<div class="step"><code>{_e(c)}</code><span>{_e(d)}</span></div>' for c, d in flow_steps)
 
     doc = f"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>autoeval · scan {_e(summary.scan_id)}</title>
+<title>Scan {_e(summary.scan_id)} · autoeval</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Crect x='1' y='1' width='18' height='18' rx='5' fill='%230f5c63'/%3E%3Cpath d='M5.5 10.5l3 3 6-7' stroke='%23fff' stroke-width='1.9' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<script>{_HEAD_JS}</script>
 <style>{_CSS}</style>
 </head>
 <body>
-<div class="wrap">
+<div class="sheet">
   <header class="top">
-    <div class="brand"><span class="mark"><svg viewBox="0 0 24 24"><path d="M5 13l4.5 4.5L19 7"/></svg></span>autoeval<span class="slash">/</span><span class="muted">scan report</span></div>
-    <button class="ghost" id="theme" type="button" aria-label="Toggle theme">◐</button>
+    <div class="brand">{_MARK}<span>autoeval</span><span class="crumb-sep">/</span><span class="crumb">Scan report</span></div>
+    <button class="icon-btn" id="theme" type="button" aria-label="Toggle light or dark theme" title="Toggle theme">{_icon("contrast")}</button>
   </header>
 
-  <section class="hero">
-    <div class="eyebrow">Production failure scan</div>
-    <h1>{len(modes)} failure mode{"s" if len(modes) != 1 else ""} across {n_traces:,} trace{"s" if n_traces != 1 else ""}</h1>
-    <div class="meta">
-      <span>{_e(_fmt_dt(summary.created_at))}</span>
-      <span class="sep"></span><span>harness <b class="mono">{_e(summary.harness_used)}</b></span>
-      <span class="sep"></span><span>scan <b class="mono">{_e(summary.scan_id)}</b></span>
-    </div>
-    <div class="meters">
-      <div class="meter">
-        <div class="meter-l"><span>LLM spend vs budget</span><span class="num"><b>{_usd(summary.llm_cost_usd)}</b> / {_usd(summary.budget_usd)}</span></div>
-        <div class="bar thin {"over" if summary.llm_cost_usd > summary.budget_usd else ""}"><i style="width:{spend_pct:.1f}%"></i></div>
-      </div>
-      <div class="meter">
-        <div class="meter-l"><span>Replay capability</span><span class="num"><b>{replay_ready}</b> / {n_loaded} replay-ready · {eval_only} eval-only</span></div>
-        <div class="bar thin split"><i class="ok" style="width:{replay_pct:.1f}%"></i><i class="rest" style="width:{100 - replay_pct:.1f}%"></i></div>
-      </div>
-    </div>
+  <section class="title">
+    <h1>{_e(title)}</h1>
+    <div class="meta">{meta}</div>
   </section>
 
-  <section class="kpis">{kpi_html}</section>
+  <div class="ledger">{ledger}</div>
+  {distribution}
+  {modes_block}
 
-  <div class="cols">
-    <main>
-      <div class="sec-h"><h2>Ranked failure modes</h2><span class="faint">severity, then affected traces</span>
-        {'<button class="ghost sm" id="expand" type="button">Expand excerpts</button>' if modes else ""}</div>
-      <div class="modes">{modes_html}</div>
-    </main>
-    <aside>
-      {f'<nav class="toc"><div class="toc-h">Modes</div>{toc}</nav>' if modes else ""}
-      <div class="next">
-        <div class="toc-h">Next steps</div>
-        <ol>
-          <li><code>autoeval generate</code><span>Turn accepted modes into a regression set + <span class="mono">checks.yaml</span></span></li>
-          <li><code>autoeval calibrate</code><span>Blind-label traces, measure judge TPR/TNR on held-out</span></li>
-          <li><code>autoeval replay --step</code><span>Re-run the decision step on your new prompt: fixed / broke / flaky</span></li>
-        </ol>
-      </div>
-      <div class="legend">
-        <div><span class="prov code">CODE</span> deterministic, $0, reproducible</div>
-        <div><span class="prov llm">LLM</span> semantic, from redacted traces</div>
-        <div><span class="pii">&lt;EMAIL_1&gt;</span> PII replaced locally</div>
-      </div>
-    </aside>
-  </div>
-  <footer>Generated by autoeval · local-first · trace content shown is redacted</footer>
+  <section class="sec flow-sec">
+    <div class="sec-h"><h2>Next</h2></div>
+    <div class="flow">{flow}</div>
+  </section>
+
+  <footer>Generated by autoeval · local-first · all trace content shown is redacted</footer>
 </div>
-<script>
-(function(){{
-  var root=document.documentElement, key="autoeval.report.theme";
-  try{{var t=localStorage.getItem(key); if(t) root.dataset.theme=t;}}catch(e){{}}
-  document.getElementById("theme").onclick=function(){{
-    var dark = root.dataset.theme ? root.dataset.theme==="dark" : matchMedia("(prefers-color-scheme: dark)").matches;
-    root.dataset.theme = dark ? "light" : "dark";
-    try{{localStorage.setItem(key, root.dataset.theme);}}catch(e){{}}
-  }};
-  var ex=document.getElementById("expand");
-  if(ex) ex.onclick=function(){{
-    var all=[].slice.call(document.querySelectorAll("details.excerpt"));
-    var open=all.some(function(d){{return !d.open;}});
-    all.forEach(function(d){{d.open=open;}});
-    ex.textContent = open ? "Collapse excerpts" : "Expand excerpts";
-  }};
-}})();
-</script>
+<script>{_BODY_JS}</script>
 </body>
 </html>
 """
@@ -364,157 +466,238 @@ def render_scan_report(
     return output_path
 
 
-_CSS = r"""
-:root{
-  --font:"Inter","Segoe UI Variable Text","Segoe UI",-apple-system,BlinkMacSystemFont,system-ui,sans-serif;
-  --mono:"JetBrains Mono","Cascadia Code","SF Mono",ui-monospace,Menlo,Consolas,monospace;
-  --bg:#f6f7f9;--panel:#fff;--sunken:#f1f3f6;--border:#e3e6eb;--border-2:#d4d8df;
-  --text:#14161b;--text-2:#4f5663;--text-3:#8a909c;
-  --accent:#4f55d4;--accent-bg:rgba(79,85,212,.08);
-  --high:#cf2f38;--high-bg:rgba(207,47,56,.08);--high-line:rgba(207,47,56,.28);
-  --med:#b06700;--med-bg:rgba(176,103,0,.09);--med-line:rgba(176,103,0,.28);
-  --low:#4b6584;--low-bg:rgba(75,101,132,.09);--low-line:rgba(75,101,132,.26);
-  --ok:#12804d;--ok-bg:rgba(18,128,77,.08);
-  --pii:#7347d1;--pii-bg:rgba(115,71,209,.08);
-  --bar:#cfd4dc;color-scheme:light;
+# ---------------------------------------------------------------------------
+# Theme tokens, CSS and JS
+# ---------------------------------------------------------------------------
+
+_LIGHT = {
+    "background": "#faf9f6",
+    "card": "#ffffff",
+    "muted": "#f2f0ea",
+    "foreground": "#171614",
+    "muted-foreground": "#5c5850",
+    "border": "#e5e2da",
+    "border-strong": "#d2cec3",
+    "primary": "#0f5c63",
+    "primary-foreground": "#ffffff",
+    "success": "#1b6e44",
+    "success-surface": "#ecf7f0",
+    "destructive": "#b42318",
+    "destructive-surface": "#fef2f2",
+    "warning": "#9a5b13",
+    "warning-surface": "#fef9ec",
+    "code-background": "#f4f2ec",
 }
-@media (prefers-color-scheme:dark){:root:not([data-theme=light]){
-  --bg:#09090b;--panel:#0f0f12;--sunken:#151519;--border:#222228;--border-2:#2d2d34;
-  --text:#ececf0;--text-2:#a3a3ad;--text-3:#6d6d77;--accent:#8b93ff;--accent-bg:rgba(139,147,255,.12);
-  --high:#ff6369;--high-bg:rgba(255,99,105,.11);--high-line:rgba(255,99,105,.32);
-  --med:#f5b74f;--med-bg:rgba(245,183,79,.1);--med-line:rgba(245,183,79,.3);
-  --low:#93a8c4;--low-bg:rgba(147,168,196,.1);--low-line:rgba(147,168,196,.28);
-  --ok:#3dd68c;--ok-bg:rgba(61,214,140,.1);--pii:#c4a7ff;--pii-bg:rgba(196,167,255,.12);--bar:#2d2d34;color-scheme:dark;}}
-:root[data-theme=dark]{
-  --bg:#09090b;--panel:#0f0f12;--sunken:#151519;--border:#222228;--border-2:#2d2d34;
-  --text:#ececf0;--text-2:#a3a3ad;--text-3:#6d6d77;--accent:#8b93ff;--accent-bg:rgba(139,147,255,.12);
-  --high:#ff6369;--high-bg:rgba(255,99,105,.11);--high-line:rgba(255,99,105,.32);
-  --med:#f5b74f;--med-bg:rgba(245,183,79,.1);--med-line:rgba(245,183,79,.3);
-  --low:#93a8c4;--low-bg:rgba(147,168,196,.1);--low-line:rgba(147,168,196,.28);
-  --ok:#3dd68c;--ok-bg:rgba(61,214,140,.1);--pii:#c4a7ff;--pii-bg:rgba(196,167,255,.12);--bar:#2d2d34;color-scheme:dark;}
+_DARK = {
+    "background": "#141413",
+    "card": "#1b1b19",
+    "muted": "#21211e",
+    "foreground": "#ecebe6",
+    "muted-foreground": "#9e9b92",
+    "border": "#2c2b27",
+    "border-strong": "#3d3b35",
+    "primary": "#52b8c2",
+    "primary-foreground": "#0e1617",
+    "success": "#52c488",
+    "success-surface": "rgba(82,196,136,0.11)",
+    "destructive": "#f06a5d",
+    "destructive-surface": "rgba(240,106,93,0.11)",
+    "warning": "#e0a448",
+    "warning-surface": "rgba(224,164,72,0.11)",
+    "code-background": "#181816",
+}
+
+
+def _tokens(values: dict[str, str], scheme: str) -> str:
+    return "".join(f"--{k}:{v};" for k, v in values.items()) + f"color-scheme:{scheme};"
+
+
+_HEAD_JS = r"""
+(function(){
+  var t=new URLSearchParams(location.search).get("theme");
+  if(t!=="light"&&t!=="dark"){try{t=localStorage.getItem("autoeval.report.theme");}catch(e){t=null;}}
+  if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t);
+})();
+"""
+
+_BODY_JS = r"""
+(function(){
+  var root=document.documentElement, key="autoeval.report.theme";
+  document.getElementById("theme").onclick=function(){
+    var cur=root.getAttribute("data-theme");
+    var dark=cur?cur==="dark":matchMedia("(prefers-color-scheme: dark)").matches;
+    var next=dark?"light":"dark";
+    root.setAttribute("data-theme",next);
+    try{localStorage.setItem(key,next);}catch(e){}
+  };
+  var ex=document.getElementById("expand");
+  if(ex) ex.onclick=function(){
+    var all=[].slice.call(document.querySelectorAll("details.excerpt"));
+    var open=all.some(function(d){return !d.open;});
+    all.forEach(function(d){d.open=open;});
+    ex.textContent=open?"Collapse excerpts":"Expand excerpts";
+  };
+})();
+"""
+
+_CSS = (
+    ":root,:root[data-theme=light]{" + _tokens(_LIGHT, "light") + "}"
+    "@media (prefers-color-scheme:dark){:root:not([data-theme=light]){" + _tokens(_DARK, "dark") + "}}"
+    ":root[data-theme=dark]{" + _tokens(_DARK, "dark") + "}"
+    + r"""
+:root{
+  --radius:6px;
+  --font-sans:ui-sans-serif,-apple-system,BlinkMacSystemFont,"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;
+  --font-mono:ui-monospace,"Cascadia Code","JetBrains Mono","SFMono-Regular",Consolas,monospace;
+}
 *{box-sizing:border-box}
 html,body{margin:0}
-body{background:var(--bg);color:var(--text);font:14px/1.55 var(--font);-webkit-font-smoothing:antialiased}
-.wrap{max-width:1160px;margin:0 auto;padding:0 32px 48px}
-.mono,code{font-family:var(--mono);font-size:.88em}
-.num{font-variant-numeric:tabular-nums}
-.muted{color:var(--text-2)} .faint{color:var(--text-3)}
-.top{display:flex;align-items:center;justify-content:space-between;height:60px;border-bottom:1px solid var(--border)}
-.brand{display:flex;align-items:center;gap:9px;font-weight:600;letter-spacing:-.01em}
-.brand .slash{color:var(--text-3);font-weight:400}
-.mark{width:22px;height:22px;border-radius:6px;background:var(--text);display:grid;place-items:center}
-.mark svg{width:14px;height:14px;stroke:var(--bg);stroke-width:3;fill:none;stroke-linecap:round;stroke-linejoin:round}
-.ghost{border:1px solid var(--border);background:var(--panel);color:var(--text-2);border-radius:7px;height:28px;min-width:28px;padding:0 9px;cursor:pointer;font:500 12.5px var(--font)}
-.ghost:hover{color:var(--text);border-color:var(--border-2)}
-.ghost.sm{margin-left:auto}
-.hero{padding:36px 0 26px}
-.eyebrow{font-size:11.5px;font-weight:600;letter-spacing:.09em;text-transform:uppercase;color:var(--accent)}
-h1{font-size:30px;line-height:1.15;letter-spacing:-.025em;margin:8px 0 12px;font-weight:650}
-.meta{display:flex;flex-wrap:wrap;align-items:center;gap:10px;color:var(--text-2);font-size:13px}
-.meta b{color:var(--text);font-weight:600}
-.sep{width:3px;height:3px;border-radius:50%;background:var(--text-3)}
-.meters{display:grid;grid-template-columns:1fr 1fr;gap:28px;margin-top:22px;max-width:820px}
-.meter-l{display:flex;justify-content:space-between;gap:12px;font-size:12.5px;color:var(--text-2);margin-bottom:7px}
-.meter-l b{color:var(--text)}
-.bar{height:6px;background:var(--sunken);border-radius:4px;overflow:hidden;display:flex;gap:2px}
-.bar i{display:block;height:100%;background:var(--accent);border-radius:3px}
-.bar.thin{height:5px}
-.bar.over i{background:var(--high)}
-.bar.split i.ok{background:var(--ok)} .bar.split i.rest{background:var(--bar)}
-.kpis{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));border:1px solid var(--border);border-radius:12px;background:var(--panel);overflow:hidden}
-.kpi{padding:16px 18px;border-left:1px solid var(--border)}
-.kpi:first-child{border-left:0}
-.kpi-l{font-size:12px;color:var(--text-2);font-weight:500}
-.kpi-v{font-size:28px;font-weight:650;letter-spacing:-.03em;line-height:1.15;margin-top:4px}
-.kpi-s{font-size:11.5px;color:var(--text-3);margin-top:2px}
-.cols{display:grid;grid-template-columns:minmax(0,1fr) 270px;gap:32px;margin-top:34px;align-items:start}
-.sec-h{display:flex;align-items:baseline;gap:12px;margin-bottom:14px}
-.sec-h h2{font-size:16px;margin:0;letter-spacing:-.01em;font-weight:620}
-.sec-h .faint{font-size:12.5px}
-.modes{display:flex;flex-direction:column;gap:12px}
-.mode{display:grid;grid-template-columns:44px minmax(0,1fr);background:var(--panel);border:1px solid var(--border);border-radius:12px;overflow:hidden;position:relative}
-.mode::before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px}
-.mode.sev-high::before{background:var(--high)} .mode.sev-medium::before{background:var(--med)} .mode.sev-low::before{background:var(--low)}
-.mode-rank{font:600 12px var(--mono);color:var(--text-3);padding:19px 0 0 16px}
-.mode-main{padding:16px 20px 18px 4px;min-width:0}
-.mode-h{display:flex;justify-content:space-between;align-items:flex-start;gap:14px}
-.mode-h h3{margin:0;font-size:15.5px;font-weight:620;letter-spacing:-.01em;line-height:1.35}
-.tags{display:flex;gap:6px;flex:none}
-.sev,.prov,.status{display:inline-flex;align-items:center;height:21px;padding:0 7px;border-radius:5px;font:700 10.5px/1 var(--font);letter-spacing:.06em;border:1px solid}
-.sev.high{color:var(--high);background:var(--high-bg);border-color:var(--high-line)}
-.sev.medium{color:var(--med);background:var(--med-bg);border-color:var(--med-line)}
-.sev.low{color:var(--low);background:var(--low-bg);border-color:var(--low-line)}
-.prov{font-family:var(--mono);font-weight:600;letter-spacing:.03em;color:var(--text-2);background:var(--sunken);border-color:var(--border-2)}
-.prov.llm{color:var(--accent);background:var(--accent-bg);border-color:transparent}
-.prov.mixed{color:var(--text);background:var(--sunken)}
-.status{text-transform:uppercase;color:var(--text-2);border-color:var(--border-2)}
-.status.accepted{color:var(--ok);background:var(--ok-bg);border-color:transparent}
-.freq{display:flex;align-items:center;gap:12px;margin:12px 0 10px}
-.freq .bar{flex:1;max-width:340px;height:6px}
-.sev-high .freq .bar i{background:var(--high)} .sev-medium .freq .bar i{background:var(--med)} .sev-low .freq .bar i{background:var(--low)}
-.freq-l{font-size:12.5px;color:var(--text-2);white-space:nowrap}
-.freq-l b{color:var(--text)}
-.desc{margin:0 0 4px;color:var(--text-2);font-size:13.5px;max-width:72ch}
-.sub-h{font-size:10.5px;font-weight:650;letter-spacing:.08em;text-transform:uppercase;color:var(--text-3);margin:14px 0 6px}
-.quotes{display:flex;flex-direction:column;gap:6px}
-blockquote{margin:0;padding:6px 12px;border-left:2px solid var(--border-2);background:var(--sunken);border-radius:0 6px 6px 0;font:12.5px/1.55 var(--mono);color:var(--text)}
-.qs{margin:0;padding-left:18px;color:var(--text-2);font-size:13px}
-.qs li{margin:2px 0}
-.ans{display:block;color:var(--ok);font-size:12.5px}
-.mode-f{display:flex;flex-wrap:wrap;gap:16px;margin-top:12px}
-.kv{display:inline-flex;gap:7px;align-items:baseline;font-size:12px}
-.kv .k{color:var(--text-3)}
+body{background:var(--background);color:var(--foreground);font:14px/1.55 var(--font-sans);-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
+::selection{background:color-mix(in srgb,var(--primary) 24%,transparent);color:var(--foreground)}
+*{scrollbar-width:thin;scrollbar-color:var(--border-strong) transparent}
+::-webkit-scrollbar{width:10px;height:10px}
+::-webkit-scrollbar-thumb{background:var(--border-strong);border-radius:10px;border:3px solid transparent;background-clip:content-box}
+:focus{outline:none}
+:focus-visible{outline:2px solid var(--primary);outline-offset:2px;border-radius:4px}
+h1,h2,h3,h4{margin:0;font-weight:600;letter-spacing:-0.01em}
+p{margin:0}
+code,.mono{font-family:var(--font-mono)}
+.faint{color:var(--muted-foreground)}
+.sep{color:var(--border-strong);padding:0 8px}
+.i{width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+
+.sheet{max-width:960px;margin:0 auto;padding:0 32px 48px}
+.top{display:flex;align-items:center;justify-content:space-between;height:52px;border-bottom:1px solid var(--border)}
+.brand{display:flex;align-items:center;gap:8px;font-weight:600}
+.mark{width:20px;height:20px;display:block}
+.crumb-sep{color:var(--border-strong);font-weight:400}
+.crumb{color:var(--muted-foreground);font-weight:500}
+.icon-btn{width:30px;height:30px;display:grid;place-items:center;border:0;border-radius:var(--radius);background:none;color:var(--muted-foreground);cursor:pointer}
+.icon-btn:hover{background:var(--muted);color:var(--foreground)}
+.btn{display:inline-flex;align-items:center;height:30px;padding:0 12px;font:500 13px var(--font-sans);color:var(--foreground);background:var(--card);border:1px solid var(--border-strong);border-radius:var(--radius);cursor:pointer;white-space:nowrap}
+.btn:hover{background:var(--muted)}
+
+.title{padding:36px 0 24px}
+h1{font-size:28px;line-height:1.2;letter-spacing:-0.02em}
+.meta{display:flex;flex-wrap:wrap;align-items:baseline;row-gap:4px;margin-top:10px;font-size:13.5px;color:var(--muted-foreground);font-variant-numeric:tabular-nums}
+.meta b{color:var(--foreground);font-weight:600}
+
+.ledger{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));border-top:1px solid var(--border);border-bottom:1px solid var(--border)}
+.cell{padding:16px 18px;border-left:1px solid var(--border);min-width:0}
+.cell:first-child{border-left:0;padding-left:0}
+.cell-l{font-size:13px;color:var(--muted-foreground)}
+.cell-v{font-size:24px;font-weight:600;letter-spacing:-0.02em;line-height:1.2;margin-top:4px;font-variant-numeric:tabular-nums}
+.cell-s{font-size:12.5px;color:var(--muted-foreground);margin-top:2px}
+
+.sec{padding:32px 0;border-bottom:1px solid var(--border)}
+.sec-h{margin-bottom:16px}
+.sec-h.row{display:flex;justify-content:space-between;align-items:flex-end;gap:16px}
+.sec-h h2{font-size:16px}
+.sec-h p{font-size:13px;color:var(--muted-foreground);margin-top:2px}
+
+.chart-wrap{overflow-x:auto}
+.chart{display:block;width:100%;min-width:600px;height:auto}
+.c-label{font:13px var(--font-sans);fill:var(--foreground)}
+.c-count{font:12.5px var(--font-sans);fill:var(--muted-foreground);font-variant-numeric:tabular-nums}
+.c-n{font-weight:600;fill:var(--foreground)}
+.c-track{fill:var(--muted)}
+.c-bar.code{fill:var(--primary)}
+.c-bar.llm{fill:var(--warning)}
+.c-bar.mixed{fill:var(--muted-foreground)}
+.c-rule{stroke:var(--border);stroke-width:1}
+.legend{display:flex;flex-wrap:wrap;gap:6px 20px;margin-top:14px;font-size:12.5px;color:var(--muted-foreground)}
+.legend span{display:inline-flex;align-items:center;gap:7px}
+.sw{width:10px;height:10px;border-radius:2px;display:inline-block}
+.sw.code{background:var(--primary)} .sw.llm{background:var(--warning)} .sw.mixed{background:var(--muted-foreground)}
+
+.meters{display:grid;grid-template-columns:1fr 1fr;column-gap:48px;margin-top:24px;padding-top:16px;border-top:1px solid var(--border)}
+.meter-l{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;font-size:13px;color:var(--muted-foreground);margin-bottom:8px;font-variant-numeric:tabular-nums}
+.meter-l b{color:var(--foreground);font-weight:600}
+.track{height:4px;background:var(--muted);border-radius:2px;overflow:hidden}
+.track i{display:block;height:100%;border-radius:2px}
+.track i.ok{background:var(--success)} .track i.spend{background:var(--primary)} .track i.over{background:var(--destructive)}
+
+.modes{border-top:1px solid var(--border)}
+.mode{padding:24px 0;border-bottom:1px solid var(--border)}
+.mode:last-child{border-bottom:0;padding-bottom:0}
+.mode-h{display:flex;justify-content:space-between;align-items:flex-start;gap:16px}
+.mode-h h3{font-size:16px;line-height:1.4}
+.badges{display:flex;gap:6px;flex:none;align-items:center}
+.prov,.sev,.status{display:inline-flex;align-items:center;gap:6px;height:22px;padding:0 7px;border-radius:4px;font-size:12.5px;font-weight:500;white-space:nowrap}
+.prov{font-family:var(--font-mono);font-weight:400;color:var(--muted-foreground);border:1px solid var(--border)}
+.prov i{width:8px;height:8px;border-radius:2px;background:var(--primary)}
+.prov.llm i{background:var(--warning)} .prov.mixed i{background:var(--muted-foreground)}
+.sev.high{color:var(--destructive);background:var(--destructive-surface)}
+.sev.medium{color:var(--warning);background:var(--warning-surface)}
+.sev.low{color:var(--muted-foreground);background:var(--muted)}
+.status{color:var(--muted-foreground);border:1px solid var(--border)}
+.status.s-accepted{color:var(--success);background:var(--success-surface);border-color:transparent}
+.mode-stats{display:flex;flex-wrap:wrap;align-items:center;gap:6px 16px;margin-top:8px;font-size:13px;color:var(--muted-foreground);font-variant-numeric:tabular-nums}
+.mode-stats b{color:var(--foreground);font-weight:600}
+.mode-stats .mono{font-size:12.5px}
+.minibar{width:120px;height:4px;background:var(--muted);border-radius:2px;overflow:hidden}
+.minibar i{display:block;height:100%;background:var(--primary)}
+.minibar i.llm{background:var(--warning)} .minibar i.mixed{background:var(--muted-foreground)}
+.desc{margin-top:12px;max-width:68ch}
+.mode h4{font-size:13px;color:var(--foreground);margin:18px 0 8px}
+.evidence{background:var(--code-background);border-radius:var(--radius);font:12.5px/1.6 var(--font-mono);overflow:hidden}
+.evidence p{padding:9px 14px;white-space:pre-wrap;word-break:break-word}
+.evidence p+p{border-top:1px solid var(--border)}
+.qs{margin:0;padding-left:18px;max-width:68ch}
+.qs li{margin:3px 0}
+.qs li::marker{color:var(--muted-foreground)}
+.ans{display:block;color:var(--success);font-size:13px}
 .excerpts{display:flex;flex-direction:column;gap:6px}
-.excerpt{border:1px solid var(--border);border-radius:8px;background:var(--panel)}
-.excerpt summary{list-style:none;cursor:pointer;padding:7px 11px;font-size:12px;color:var(--text-2);display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.excerpt{border:1px solid var(--border);border-radius:var(--radius);background:var(--card)}
+.excerpt summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:8px;padding:8px 12px;font-size:13px;color:var(--muted-foreground);font-variant-numeric:tabular-nums}
 .excerpt summary::-webkit-details-marker{display:none}
-.excerpt summary:hover{background:var(--sunken)}
-.excerpt .chev{display:inline-block;transition:transform .15s;color:var(--text-3);font-size:14px;width:8px}
+.excerpt summary:hover{background:var(--muted)}
+.excerpt .chev{color:var(--muted-foreground);transition:transform .14s}
 .excerpt[open] .chev{transform:rotate(90deg)}
-.excerpt summary .mono{color:var(--text)}
-.cap{font:600 10.5px var(--mono);padding:1px 6px;border-radius:4px;background:var(--sunken);color:var(--text-3)}
-.cap.ok{color:var(--ok);background:var(--ok-bg)}
-.pii-n{color:var(--pii)}
-.ex-body{border-top:1px solid var(--border);padding:10px 12px;display:flex;flex-direction:column;gap:7px;max-height:420px;overflow:auto}
-.ex-row{display:grid;grid-template-columns:28px 62px minmax(0,1fr);gap:8px;font-size:12.5px}
-.ex-step{font:11px var(--mono);color:var(--text-3);padding-top:2px}
-.ex-r{font:600 10.5px var(--mono);text-transform:uppercase;letter-spacing:.04em;color:var(--text-3);padding-top:2px;overflow:hidden;text-overflow:ellipsis}
-.ex-r.assistant{color:var(--accent)} .ex-r.user{color:var(--text)} .ex-r.err{color:var(--high)}
-.ex-c{white-space:pre-wrap;word-break:break-word}
-.ex-c.code{font:11.5px/1.5 var(--mono);color:var(--text-2)}
-.ex-c.code b{color:var(--text);font-weight:600}
-.ex-c.err{color:var(--high)}
-.pii{font:600 11px var(--mono);color:var(--pii);background:var(--pii-bg);padding:0 4px;border-radius:4px;white-space:nowrap}
-.more{font-size:12px;margin-top:6px}
-.empty{border:1px dashed var(--border-2);border-radius:12px;padding:36px;text-align:center;background:var(--panel)}
-.empty-t{font-weight:600;font-size:15px}
-.empty p{color:var(--text-2);max-width:460px;margin:6px auto 0;font-size:13px}
-aside{position:sticky;top:20px;display:flex;flex-direction:column;gap:16px}
-.toc,.next,.legend{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:12px}
-.toc-h{font-size:10.5px;font-weight:650;letter-spacing:.08em;text-transform:uppercase;color:var(--text-3);margin:0 4px 8px}
-.toc a{display:flex;align-items:center;gap:8px;padding:5px 6px;border-radius:6px;color:var(--text);text-decoration:none;font-size:12.5px}
-.toc a:hover{background:var(--sunken)}
-.toc-n{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.dot{width:7px;height:7px;border-radius:2px;flex:none}
-.dot.high{background:var(--high)} .dot.medium{background:var(--med)} .dot.low{background:var(--low)}
-.next ol{margin:0;padding:0;list-style:none;counter-reset:s;display:flex;flex-direction:column;gap:10px}
-.next li{counter-increment:s;display:grid;grid-template-columns:20px 1fr;gap:2px 8px;font-size:12px;color:var(--text-2)}
-.next li::before{content:counter(s);grid-row:span 2;width:18px;height:18px;border-radius:50%;background:var(--sunken);border:1px solid var(--border-2);display:grid;place-items:center;font:600 10.5px var(--mono);color:var(--text-2)}
-.next code{display:block;background:var(--sunken);border:1px solid var(--border);border-radius:6px;padding:5px 8px;color:var(--text);font-size:11.5px}
-.next code::before{content:"$ ";color:var(--text-3)}
-.legend{display:flex;flex-direction:column;gap:8px;font-size:12px;color:var(--text-2)}
-.legend .prov{margin-right:6px}
-footer{margin-top:40px;padding-top:16px;border-top:1px solid var(--border);font-size:12px;color:var(--text-3)}
-@media (max-width:980px){.cols{grid-template-columns:1fr}aside{position:static}.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.kpi{border-left:0;border-top:1px solid var(--border)}.meters{grid-template-columns:1fr}}
-.cols>main{min-width:0}
-@media (max-width:640px){
-  .wrap{padding:0 16px 40px}h1{font-size:23px}.hero{padding:26px 0 20px}
-  .kpis{grid-template-columns:1fr 1fr}.kpi{padding:13px 14px}.kpi-v{font-size:23px}
-  .meter-l{flex-wrap:wrap;gap:2px 12px}
-  .sec-h{flex-wrap:wrap}.ghost.sm{margin-left:0}
-  .mode{grid-template-columns:1fr}.mode-rank{padding:14px 0 0 16px}.mode-main{padding:6px 14px 16px 16px}
-  .mode-h{flex-direction:column;gap:8px}.freq{flex-wrap:wrap}.freq .bar{max-width:none;flex-basis:100%}
-  .ex-row{grid-template-columns:24px 54px minmax(0,1fr)}
+.ex-meta{display:flex;flex-wrap:wrap;align-items:baseline}
+.ex-id{font-family:var(--font-mono);color:var(--foreground);font-weight:500}
+.pii-n{color:var(--warning)}
+.cap{font-family:var(--font-mono);font-size:12.5px;color:var(--muted-foreground)}
+.cap.ok{color:var(--success)}
+.ex-body{border-top:1px solid var(--border);padding:10px 14px 12px;display:flex;flex-direction:column;gap:8px;max-height:440px;overflow:auto}
+.ex-row{display:grid;grid-template-columns:28px 76px minmax(0,1fr);gap:10px;font-size:13px}
+.ex-step{font:12.5px var(--font-mono);color:var(--muted-foreground);padding-top:1px;font-variant-numeric:tabular-nums}
+.ex-r{color:var(--muted-foreground);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ex-r.r-user{color:var(--foreground);font-weight:500}
+.ex-r.r-assistant{color:var(--primary);font-weight:500}
+.ex-r.err{color:var(--destructive)}
+.ex-c{white-space:pre-wrap;word-break:break-word;max-width:68ch}
+.ex-c.code{font:12.5px/1.55 var(--font-mono);color:var(--muted-foreground);background:var(--code-background);padding:4px 8px;border-radius:4px;max-width:none}
+.ex-c.code b{color:var(--foreground);font-weight:600}
+.ex-c.err{color:var(--destructive);background:var(--destructive-surface)}
+.pii{font:500 12.5px var(--font-mono);color:var(--warning);background:var(--warning-surface);padding:0 4px;border-radius:3px;white-space:nowrap}
+.more{font-size:13px;color:var(--muted-foreground);margin-top:8px}
+.empty h2{font-size:16px}
+.empty p{color:var(--muted-foreground);max-width:60ch;margin-top:6px}
+
+.flow-sec{border-bottom:0}
+.flow{display:flex;align-items:flex-start;gap:14px}
+.step{flex:1;min-width:0;display:flex;flex-direction:column;gap:6px}
+.step code{display:block;font-size:13px;color:var(--foreground);background:var(--code-background);border:1px solid var(--border);border-radius:var(--radius);padding:6px 10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.step span{font-size:13px;color:var(--muted-foreground)}
+.flow-arrow{color:var(--border-strong);margin-top:8px}
+footer{padding-top:16px;border-top:1px solid var(--border);font-size:12.5px;color:var(--muted-foreground)}
+
+@media (max-width:860px){
+  .ledger{grid-template-columns:repeat(2,minmax(0,1fr));gap:1px;background:var(--border)}
+  .cell,.cell:first-child{border-left:0;padding:14px 16px;background:var(--background)}
+  .meters{grid-template-columns:1fr;row-gap:16px}
+  .flow{flex-direction:column}
+  .flow-arrow{transform:rotate(90deg);margin:0}
 }
-@media print{aside .toc,.ghost{display:none}.excerpt{break-inside:avoid}}
+@media (max-width:640px){
+  .sheet{padding:0 16px 40px}
+  h1{font-size:23px}
+  .title{padding:26px 0 18px}
+  .mode-h{flex-direction:column;gap:8px}
+  .ex-row{grid-template-columns:24px 64px minmax(0,1fr)}
+}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+@media print{.icon-btn,.btn{display:none}.excerpt{break-inside:avoid}.chart-wrap{overflow:visible}}
 """
+)

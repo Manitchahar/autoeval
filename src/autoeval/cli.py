@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import sys
 import webbrowser
 from pathlib import Path
 
@@ -42,6 +43,9 @@ app = typer.Typer(
     help="Local-first, observability-agnostic auto-eval engine.",
     no_args_is_help=True,
 )
+if hasattr(sys.stdout, "reconfigure"):
+    with contextlib.suppress(OSError, ValueError):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 console = Console()
 
 

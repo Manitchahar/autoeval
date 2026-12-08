@@ -327,6 +327,36 @@ def _cluster_findings(findings: list[FailureFinding]) -> list[FailureMode]:
     return modes
 
 
+def _sample_for_pass2(
+    traces: list[CanonicalTrace],
+    det_findings: list[FailureFinding],
+    max_traces: int,
+) -> list[CanonicalTrace]:
+    """Select up to `max_traces` spread across deterministic hits and the full timeline."""
+    if len(traces) <= max_traces:
+        return traces
+    flagged_ids = {f.trace_id for f in det_findings}
+    selected: list[CanonicalTrace] = []
+    seen: set[str] = set()
+
+    # Take up to half the Pass 2 budget from evenly spaced traces across the full corpus
+    # so bugs distributed anywhere in time are guaranteed representation.
+    step = len(traces) / max_traces
+    for i in range(max_traces):
+        tr = traces[min(int(i * step), len(traces) - 1)]
+        if tr.trace_id not in seen:
+            selected.append(tr)
+            seen.add(tr.trace_id)
+
+    # Ensure at least some deterministic-flagged traces are included for cross-check
+    if flagged_ids and not any(t.trace_id in flagged_ids for t in selected):
+        for tr in traces:
+            if tr.trace_id in flagged_ids and tr.trace_id not in seen:
+                selected[-1] = tr
+                break
+    return selected[:max_traces]
+
+
 def run_scan(
     store: AutoEvalStore,
     *,
@@ -338,16 +368,17 @@ def run_scan(
     root: Path | None = None,
 ) -> ScanSummary:
     """Run deterministic + LLM/harness failure discovery and cluster into FailureModes."""
-    raw_traces = store.list_traces(limit=max_traces)
+    all_raw_traces = store.list_traces()
     redacted_traces = [
         t if (t.redacted_messages or not t.messages) else redact_trace(t)
-        for t in raw_traces
+        for t in all_raw_traces
     ]
 
-    # Step 1: Deterministic $0 detectors
+    # Step 1: Deterministic $0 detectors across ALL traces
     det_findings = scan_all_deterministic(redacted_traces)
 
-    # Step 2: Pass 2 semantic failure discovery
+    # Step 2: Pass 2 semantic failure discovery on stratified sample up to max_traces
+    pass2_traces = _sample_for_pass2(redacted_traces, det_findings, max_traces)
     llm_findings: list[FailureFinding] = []
     llm_cost = 0.0
     harness_used = "demo"
@@ -356,13 +387,13 @@ def run_scan(
     if harness is not None and harness_name in _CODING_AGENT_HARNESSES:
         harness_used = harness_name
         llm_findings, llm_cost = _invoke_coding_harness(
-            harness, redacted_traces, det_findings, policy_text, root
+            harness, pass2_traces, det_findings, policy_text, root
         )
     else:
         active_client = llm_client or DemoLLMClient()
         harness_used = "demo" if isinstance(active_client, DemoLLMClient) else "api"
         llm_findings, llm_cost = _discover_via_llm(
-            redacted_traces, policy_text, budget_usd, active_client
+            pass2_traces, policy_text, budget_usd, active_client
         )
 
     # Step 3: Cluster into ranked FailureModes
