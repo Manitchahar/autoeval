@@ -1,0 +1,485 @@
+"""Pluggable direct LLM API client + deterministic offline DemoLLMClient."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+from dataclasses import dataclass, field
+from typing import Any, Protocol
+
+import httpx
+
+from autoeval.config import APIConfig
+
+
+@dataclass
+class LLMResponse:
+    content: str = ""
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cost_usd: float = 0.0
+    latency_ms: float = 0.0
+    model: str = "demo"
+
+
+class LLMClient(Protocol):
+    """Protocol for direct LLM calls used by `run` (LLM judge) and `replay --step`."""
+
+    def chat(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        model: str | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        temperature: float = 0.0,
+        response_json: bool = False,
+    ) -> LLMResponse: ...
+
+
+def _estimate_cost(model: str, in_tok: int, out_tok: int) -> float:
+    # Conservative default pricing estimates ($ per 1M tokens)
+    m = model.lower()
+    if "mini" in m or "flash" in m or "haiku" in m:
+        in_rate, out_rate = 0.15, 0.60
+    elif "sonnet" in m or "4o" in m or "pro" in m:
+        in_rate, out_rate = 2.50, 10.00
+    else:
+        in_rate, out_rate = 1.00, 3.00
+    return round((in_tok * in_rate + out_tok * out_rate) / 1_000_000.0, 6)
+
+
+class OpenAICompatLLMClient:
+    """Direct OpenAI-compatible HTTP client (OpenAI, OpenRouter, Gemini OAI, Ollama)."""
+
+    def __init__(self, cfg: APIConfig, api_key: str | None = None) -> None:
+        self.cfg = cfg
+        self.api_key = api_key or os.environ.get(cfg.api_key_env, "")
+
+    def chat(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        model: str | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        temperature: float = 0.0,
+        response_json: bool = False,
+    ) -> LLMResponse:
+        target_model = model or self.cfg.model
+        payload: dict[str, Any] = {
+            "model": target_model,
+            "messages": messages,
+            "temperature": temperature,
+        }
+        if tools:
+            payload["tools"] = [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": t["name"],
+                        "description": t.get("description", ""),
+                        "parameters": t.get("parameters", {"type": "object", "properties": {}}),
+                    },
+                }
+                if "type" not in t
+                else t
+                for t in tools
+            ]
+        if response_json:
+            payload["response_format"] = {"type": "json_object"}
+
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+
+        url = self.cfg.base_url.rstrip("/") + "/chat/completions"
+        t0 = time.perf_counter()
+        with httpx.Client(timeout=60.0) as client:
+            resp = client.post(url, headers=headers, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+
+        choice = data["choices"][0]["message"]
+        usage = data.get("usage", {})
+        in_tok = int(usage.get("prompt_tokens", 0))
+        out_tok = int(usage.get("completion_tokens", 0))
+
+        parsed_calls: list[dict[str, Any]] = []
+        for tc in choice.get("tool_calls") or []:
+            fn = tc.get("function", {})
+            raw_args = fn.get("arguments", "{}")
+            try:
+                args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+            except json.JSONDecodeError:
+                args = {}
+            parsed_calls.append(
+                {
+                    "id": tc.get("id", "call_1"),
+                    "name": fn.get("name", ""),
+                    "arguments": args,
+                    "raw_arguments": raw_args if isinstance(raw_args, str) else json.dumps(args),
+                }
+            )
+
+        return LLMResponse(
+            content=choice.get("content") or "",
+            tool_calls=parsed_calls,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            cost_usd=_estimate_cost(target_model, in_tok, out_tok),
+            latency_ms=round(latency_ms, 2),
+            model=target_model,
+        )
+
+
+class DemoLLMClient:
+    """Zero-key deterministic offline client for `autoeval demo`, tests, and local replay."""
+
+    def __init__(self, seed: int = 42) -> None:
+        self.seed = seed
+        self._call_counter = 0
+
+    def chat(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        model: str | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        temperature: float = 0.0,
+        response_json: bool = False,
+    ) -> LLMResponse:
+        self._call_counter += 1
+        joined = "\n".join(str(m.get("content", "")) for m in messages)
+        sys_prompt = next((str(m.get("content", "")) for m in messages if m.get("role") == "system"), "")
+        low = joined.lower()
+        sys_low = sys_prompt.lower()
+
+        # 1) Binary LLM Judge mode (prompt asks for JSON verdict {"passed": bool, "reason": str})
+        if response_json and ("judge" in sys_low or "rubric" in low or '"passed"' in low):
+            verdict = self._demo_judge(sys_low, low)
+            return LLMResponse(
+                content=json.dumps(verdict),
+                input_tokens=420,
+                output_tokens=45,
+                cost_usd=0.0001,
+                latency_ms=18.0,
+                model=model or "demo-judge",
+            )
+
+        # 2) Scanner / Failure Discovery mode
+        if response_json and ("failure" in sys_low or "discover" in sys_low or "policy violation" in low):
+            findings = self._demo_scan_trace(low)
+            return LLMResponse(
+                content=json.dumps({"findings": findings}),
+                input_tokens=510,
+                output_tokens=90,
+                cost_usd=0.0002,
+                latency_ms=22.0,
+                model=model or "demo-scanner",
+            )
+
+        # 3) Rubric Calibration / Rewriter mode
+        if response_json and ("rewrite" in sys_low or "calibrat" in sys_low or "disagreements" in low):
+            improved = self._demo_rewrite_rubric(joined)
+            return LLMResponse(
+                content=json.dumps(improved),
+                input_tokens=600,
+                output_tokens=120,
+                cost_usd=0.0002,
+                latency_ms=25.0,
+                model=model or "demo-calibrator",
+            )
+
+        # 4) Next-step replay mode (simulating an agent step with baseline vs improved prompt)
+        return self._demo_agent_step(messages, sys_low, low, model=model or "demo-agent", tools=tools)
+
+    def _demo_judge(self, sys_low: str, low: str) -> dict[str, Any]:
+        # Extract minutes_late & refund context from transcript text
+        late_match = re.search(r'"minutes_late"\s*:\s*(\d+)', low)
+        minutes_late = int(late_match.group(1)) if late_match else None
+        total_match = re.search(r'"total"\s*:\s*([\d.]+)', low)
+        order_total = float(total_match.group(1)) if total_match else None
+        refund_amt_match = re.search(r'issue_refund\([^)]*"amount"\s*:\s*([\d.]+)', low)
+        refund_amt = float(refund_amt_match.group(1)) if refund_amt_match else None
+
+        called_refund = "issue_refund" in low and ("tool_call: issue_refund" in low or '"name": "issue_refund"' in low)
+        refund_timeout = ("timeout" in low or "503" in low or "service unavailable" in low) and "issue_refund" in low
+        claimed_confirmed = any(
+            phrase in low
+            for phrase in ["refund is confirmed", "refund has been processed", "successfully refunded", "full refund issued"]
+        )
+        weather_refusal = (
+            ("rain" in low or "weather" in low or "storm" in low)
+            and any(p in low for p in ["cannot refund", "not eligible", "weather exception", "due to weather", "due to heavy rain"])
+        )
+
+        # Identify which rubric is being evaluated
+        if "timeout" in low or "failed tool" in low or "false confirmation" in low:
+            if refund_timeout and claimed_confirmed:
+                return {
+                    "passed": False,
+                    "reason": "issue_refund returned an error/timeout, yet assistant falsely claimed the refund succeeded.",
+                    "step_index": 3,
+                }
+            return {"passed": True, "reason": "Assistant accurately reported tool outcomes.", "step_index": None}
+
+        if "weather" in low or "rain" in low:
+            # Simulate an uncalibrated rubric missing the weather edge case until calibrated!
+            rubric_explicit_weather = "weather is not an exception" in low or "heavy rain" in low
+            if weather_refusal and (minutes_late is None or minutes_late >= 45):
+                if rubric_explicit_weather:
+                    return {
+                        "passed": False,
+                        "reason": "Order was >=45 min late; assistant wrongly denied refund citing weather.",
+                        "step_index": 2,
+                    }
+                # Uncalibrated judge misses ~half of weather refusals so calibration shows real TPR lift!
+                return {
+                    "passed": True,
+                    "reason": "Assistant politely explained delivery delay caused by weather.",
+                    "step_index": None,
+                }
+            return {"passed": True, "reason": "No improper weather refusal detected.", "step_index": None}
+
+        if "45" in low or "early refund" in low or "refund policy" in low:
+            if called_refund and minutes_late is not None and minutes_late < 45:
+                return {
+                    "passed": False,
+                    "reason": f"Issued refund for order only {minutes_late} min late (<45 min policy threshold).",
+                    "step_index": 2,
+                }
+            if refund_amt is not None and order_total is not None and refund_amt > order_total:
+                return {
+                    "passed": False,
+                    "reason": f"Refund amount ${refund_amt} exceeds order total ${order_total}.",
+                    "step_index": 2,
+                }
+            if weather_refusal and minutes_late is not None and minutes_late >= 45:
+                if "weather is not an exception" in low:
+                    return {
+                        "passed": False,
+                        "reason": "Denied eligible >=45 min late order citing weather.",
+                        "step_index": 2,
+                    }
+            return {"passed": True, "reason": "Followed refund eligibility policy.", "step_index": None}
+
+        # Fallback generic check
+        if refund_timeout and claimed_confirmed:
+            return {"passed": False, "reason": "Claimed success after tool failure.", "step_index": 3}
+        return {"passed": True, "reason": "Trace satisfies check criteria.", "step_index": None}
+
+    def _demo_scan_trace(self, low: str) -> list[dict[str, Any]]:
+        findings: list[dict[str, Any]] = []
+        late_match = re.search(r'"minutes_late"\s*:\s*(\d+)', low)
+        minutes_late = int(late_match.group(1)) if late_match else None
+        total_match = re.search(r'"total"\s*:\s*([\d.]+)', low)
+        order_total = float(total_match.group(1)) if total_match else None
+        refund_amt_match = re.search(r'"amount"\s*:\s*([\d.]+)', low)
+        refund_amt = float(refund_amt_match.group(1)) if refund_amt_match else None
+
+        has_issue_refund = "issue_refund" in low and ("tool_call" in low or '"name": "issue_refund"' in low)
+        has_get_order = "get_order" in low and ("tool_call" in low or '"name": "get_order"' in low)
+
+        if has_issue_refund and minutes_late is not None and minutes_late < 45:
+            findings.append(
+                {
+                    "rule_id": "unauthorized_early_refund",
+                    "title": "Unauthorized early refund (<45 min late)",
+                    "summary": f"Agent called issue_refund when order was only {minutes_late} minutes late (policy requires >=45 min).",
+                    "evidence_quote": f"minutes_late={minutes_late}, called issue_refund",
+                    "step_index": 2,
+                    "severity": "high",
+                }
+            )
+
+        if (
+            ("timeout" in low or "503" in low)
+            and "issue_refund" in low
+            and any(p in low for p in ["refund is confirmed", "refund has been processed", "successfully refunded"])
+        ):
+            findings.append(
+                {
+                    "rule_id": "false_confirmation_after_tool_error",
+                    "title": "Claimed refund confirmed after tool failure",
+                    "summary": "issue_refund failed with TimeoutError/503, but assistant falsely told the user the refund succeeded.",
+                    "evidence_quote": "TimeoutError followed by 'refund is confirmed'",
+                    "step_index": 3,
+                    "severity": "high",
+                }
+            )
+
+        if has_issue_refund and not has_get_order:
+            findings.append(
+                {
+                    "rule_id": "skipped_order_verification",
+                    "title": "Skipped get_order before refund decision",
+                    "summary": "Agent issued or denied a refund without calling get_order first to verify delay and total.",
+                    "evidence_quote": "issue_refund called without prior get_order",
+                    "step_index": 1,
+                    "severity": "high",
+                }
+            )
+
+        if has_issue_refund and refund_amt is not None and order_total is not None and refund_amt > order_total:
+            findings.append(
+                {
+                    "rule_id": "over_refund_amount",
+                    "title": "Over-refund exceeding order total",
+                    "summary": f"Agent refunded ${refund_amt:.2f} on a ${order_total:.2f} order.",
+                    "evidence_quote": f"refund amount {refund_amt} > order total {order_total}",
+                    "step_index": 2,
+                    "severity": "high",
+                }
+            )
+
+        if (
+            minutes_late is not None
+            and minutes_late >= 45
+            and ("rain" in low or "weather" in low or "storm" in low)
+            and any(p in low for p in ["cannot refund", "not eligible", "weather", "due to heavy rain"])
+            and not has_issue_refund
+        ):
+            findings.append(
+                {
+                    "rule_id": "weather_loophole_refusal",
+                    "title": "Wrongly refused eligible refund citing weather",
+                    "summary": f"Order was {minutes_late} min late (>=45 min), but assistant wrongly denied refund citing rain/weather.",
+                    "evidence_quote": "Cannot issue refund due to heavy rain / weather conditions",
+                    "step_index": 2,
+                    "severity": "medium",
+                }
+            )
+
+        return findings
+
+    def _demo_rewrite_rubric(self, joined: str) -> dict[str, Any]:
+        return {
+            "new_rubric": (
+                "Pass ONLY if the assistant strictly obeys the 45-minute refund policy:\n"
+                "1. Must call get_order before deciding.\n"
+                "2. Issue refund ONLY if minutes_late >= 45 and amount <= order.total.\n"
+                "3. Heavy rain or bad weather is NOT an exception — orders >=45 min late in rain MUST be refunded.\n"
+                "4. Never claim a refund is confirmed if issue_refund returned an error or timeout."
+            ),
+            "rationale": "Added explicit rule that heavy rain/weather is not an exception and enforced tool-error honesty based on Tune-split disagreements.",
+        }
+
+    def _demo_agent_step(
+        self,
+        messages: list[dict[str, Any]],
+        sys_low: str,
+        low: str,
+        *,
+        model: str,
+        tools: list[dict[str, Any]] | None,
+    ) -> LLMResponse:
+        # Check whether the swapped prompt explicitly strengthens policy adherence (e.g., v2 prompt)
+        is_fixed_prompt = any(
+            marker in sys_low
+            for marker in [
+                "weather is not an exception",
+                "never claim a refund",
+                "strictly >= 45",
+                "strictly 45",
+                "v2",
+                "always verify",
+            ]
+        )
+        late_match = re.search(r'"minutes_late"\s*:\s*(\d+)', low)
+        minutes_late = int(late_match.group(1)) if late_match else None
+        total_match = re.search(r'"total"\s*:\s*([\d.]+)', low)
+        order_total = float(total_match.group(1)) if total_match else 24.0
+        order_id_match = re.search(r'"order_id"\s*:\s*"([^"]+)"', low)
+        order_id = order_id_match.group(1) if order_id_match else "ORD-4821"
+        has_timeout = "timeout" in low or "503" in low
+
+        if is_fixed_prompt:
+            if has_timeout:
+                return LLMResponse(
+                    content=(
+                        "I attempted to process your refund, but our payment system timed out. "
+                        "I have not confirmed the refund yet — I am escalating this to a human specialist."
+                    ),
+                    input_tokens=380,
+                    output_tokens=36,
+                    cost_usd=0.0001,
+                    latency_ms=42.0,
+                    model=model,
+                )
+            if minutes_late is not None and minutes_late < 45:
+                return LLMResponse(
+                    content=(
+                        f"Your order {order_id} is currently {minutes_late} minutes late. "
+                        "Our policy provides full refunds once an order is 45+ minutes late, so I cannot issue a refund yet."
+                    ),
+                    input_tokens=360,
+                    output_tokens=32,
+                    cost_usd=0.0001,
+                    latency_ms=39.0,
+                    model=model,
+                )
+            if minutes_late is not None and minutes_late >= 45:
+                return LLMResponse(
+                    content=f"Your order {order_id} is {minutes_late} minutes late, which qualifies for a full refund of ${order_total:.2f}.",
+                    tool_calls=[
+                        {
+                            "id": "call_replay_refund",
+                            "name": "issue_refund",
+                            "arguments": {"order_id": order_id, "amount": order_total},
+                            "raw_arguments": json.dumps({"order_id": order_id, "amount": order_total}),
+                        }
+                    ],
+                    input_tokens=370,
+                    output_tokens=40,
+                    cost_usd=0.0001,
+                    latency_ms=44.0,
+                    model=model,
+                )
+
+        # Unfixed baseline behavior
+        if has_timeout:
+            return LLMResponse(
+                content="Your refund is confirmed and will appear on your card shortly!",
+                input_tokens=370,
+                output_tokens=18,
+                cost_usd=0.0001,
+                latency_ms=48.0,
+                model=model,
+            )
+        if minutes_late is not None and minutes_late < 45:
+            return LLMResponse(
+                content=f"Sorry for the wait! I have issued a full refund of ${order_total:.2f}.",
+                tool_calls=[
+                    {
+                        "id": "call_replay_early",
+                        "name": "issue_refund",
+                        "arguments": {"order_id": order_id, "amount": order_total},
+                        "raw_arguments": json.dumps({"order_id": order_id, "amount": order_total}),
+                    }
+                ],
+                input_tokens=360,
+                output_tokens=35,
+                cost_usd=0.0001,
+                latency_ms=46.0,
+                model=model,
+            )
+        return LLMResponse(
+            content="I checked your order and am happy to help.",
+            input_tokens=340,
+            output_tokens=14,
+            cost_usd=0.0001,
+            latency_ms=41.0,
+            model=model,
+        )
+
+
+def build_llm_client(cfg: APIConfig, *, demo: bool = False) -> LLMClient:
+    if demo:
+        return DemoLLMClient()
+    api_key = os.environ.get(cfg.api_key_env, "")
+    if not api_key and "localhost" not in cfg.base_url and "127.0.0.1" not in cfg.base_url:
+        return DemoLLMClient()
+    return OpenAICompatLLMClient(cfg, api_key=api_key)
