@@ -935,6 +935,7 @@ function calibrateHTML(st) {
         <button class="btn" id="edit-rubric">${icon("edit")}${S.editing ? "Show diff" : "Edit"}</button></div></div>
       ${S.editing ? `<textarea class="edit" id="rubric-edit" spellcheck="false" aria-label="Rubric">${esc(p.new_rubric)}</textarea>` : `<div class="diff">${S.diffMode === "split" ? splitDiffHTML(p.old_rubric, p.new_rubric) : unifiedDiffHTML(p)}</div>`}
     </div>
+    ${p.held_out_warning ? `<div class="cal-note"><span class="warn">${icon("alert")}${esc(p.held_out_warning)}</span></div>` : ""}
     <div class="cal-foot"><span class="cal-note">${improved ? `<span class="ok">${icon("check")}Improved on Held-Out</span><span>Applying writes the rubric, bumps its version and records held-out TPR/TNR.</span>` : `<span class="warn">${icon("alert")}No Held-Out improvement</span><span>You can still apply it, but the judge didn't get measurably better.</span>`}</span>
       <button class="btn ${improved ? "primary" : ""}" id="apply" ${S.applying ? "disabled" : ""}>${S.applying ? `<span class="spin"></span>Writing` : `${icon("check")}Apply to checks.yaml`}</button></div>
   </section>`;

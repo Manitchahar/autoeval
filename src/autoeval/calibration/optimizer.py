@@ -11,7 +11,12 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from autoeval.calibration.labels import split_tune_held_out
+from autoeval.calibration.labels import (
+    check_pins,
+    load_split_state,
+    record_split_use,
+    split_tune_held_out,
+)
 from autoeval.calibration.stats import compute_judge_metrics
 from autoeval.generator.checks import load_checks, save_checks
 from autoeval.llm import LLMClient
@@ -31,6 +36,12 @@ class CalibrationPreview(BaseModel):
     tune_disagreements_used: int
     improved_on_held_out: bool
     unified_diff: str
+    held_out_evaluations: int = 0
+    held_out_warning: str = ""
+
+
+# Each proposal peeks at Held-Out once; repeated peeks let rubric selection overfit it.
+HELD_OUT_REUSE_WARN = 5
 
 
 class _RubricRewrite(BaseModel):
@@ -101,8 +112,13 @@ def propose_calibration(
     *,
     harness: Any | None = None,
     evaluate_fn: Any | None = None,
+    split_state_path: Path | None = None,
 ) -> CalibrationPreview:
-    """Only Tune disagreements reach the rewriter. Improvement uses balanced accuracy."""
+    """Only Tune disagreements reach the rewriter. Improvement uses balanced accuracy.
+
+    With ``split_state_path``, traces keep the split they were first used in, so
+    later labels can never move a Held-Out trace into the rewriter's view.
+    """
     if check.type != "llm_judge":
         raise ValueError("Calibration requires an llm_judge check")
     if evaluate_fn is None:
@@ -110,10 +126,21 @@ def propose_calibration(
 
         evaluate_fn = evaluate_llm_judge
 
+    pins = check_pins(load_split_state(split_state_path), check.id) if split_state_path else None
     tune, held_out = split_tune_held_out([
         label for label in labels
         if label.check_id == check.id and label.trace_id in traces_by_id
-    ])
+    ], pinned=pins)
+    held_out_evaluations = (
+        record_split_use(split_state_path, check.id, tune, held_out) if split_state_path else 0
+    )
+    held_out_warning = ""
+    if held_out_evaluations >= HELD_OUT_REUSE_WARN:
+        held_out_warning = (
+            f"Held-Out has been evaluated {held_out_evaluations} times for this check. "
+            "Repeatedly picking rubrics by Held-Out score overfits it; label fresh traces "
+            "before trusting further improvements."
+        )
 
     def score(spec: CheckSpec, split: list[HumanLabel]) -> dict[str, Any]:
         verdicts = {}
@@ -154,6 +181,8 @@ def propose_calibration(
             before_score is not None and after_score is not None and after_score > before_score
         ),
         unified_diff=diff,
+        held_out_evaluations=held_out_evaluations,
+        held_out_warning=held_out_warning,
     )
 
 
