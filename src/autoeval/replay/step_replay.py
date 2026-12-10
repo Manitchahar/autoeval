@@ -20,8 +20,30 @@ from autoeval.models import (
     ReplaySummary,
     ToolCall,
 )
-from autoeval.redaction import redact_trace
+from autoeval.redaction import RedactionState, redact_trace
 from autoeval.store import AutoEvalStore
+
+
+def _is_replayable_position(trace: CanonicalTrace, position: int | None) -> bool:
+    messages = trace.messages
+    return (
+        position is not None
+        and 0 < position < len(messages)
+        and messages[position].role == "assistant"
+        and messages[position - 1].role in ("user", "tool")
+    )
+
+
+def _replay_position(trace: CanonicalTrace, preferred: int | None) -> int | None:
+    """Use the regression case's chosen decision step when valid, else the last one."""
+    if _is_replayable_position(trace, preferred):
+        return preferred
+    return find_replay_step_index(trace)
+
+
+# Step replay never executes the proposed tool calls, so checks about recorded tool
+# execution failures cannot change and would pin every such case at "unchanged_fail".
+_NOT_REPLAYABLE_CHECK_TYPES = {"no_tool_errors"}
 
 
 def find_replay_step_index(trace: CanonicalTrace) -> int | None:
@@ -82,7 +104,17 @@ def _candidate_trace(
         "messages": [*prefix, assistant],
         "tool_events": [*prior_events, *new_events],
     })
-    redacted = redact_trace(candidate)
+    # Share one redaction state with the recorded trace so history values keep their
+    # placeholders and new values (e.g. PII in a candidate prompt) never reuse one.
+    state = RedactionState()
+    for msg in trace.redacted_messages:
+        state.reserve_placeholders(msg.content)
+    for event in trace.redacted_tool_events:
+        state.reserve_placeholders(event.model_dump_json())
+    redact_trace(trace, state=state)
+    warm_count = state.replacements
+    redacted = redact_trace(candidate, state=state)
+    redacted.pii_redacted_count = state.replacements - warm_count
 
     # Preserve import-time redactions (including custom patterns) for recorded history.
     if trace.redacted_messages:
@@ -93,10 +125,13 @@ def _candidate_trace(
             )
             safe_prefix = _with_system_prompt(safe_prefix, safe_prompt)
         redacted.redacted_messages = [*safe_prefix, redacted.redacted_messages[-1]]
-    if trace.redacted_tool_events:
-        redacted.redacted_tool_events = [
-            event for event in trace.redacted_tool_events if event.step_index in history_indices
-        ] + redacted.redacted_tool_events[len(prior_events):]
+    safe_prior = [
+        event for event in trace.redacted_tool_events if event.step_index in history_indices
+    ]
+    # Only reuse import-time copies when they line up with the prior events we kept;
+    # otherwise (e.g. events rebuilt from messages) keep the freshly redacted ones.
+    if safe_prior and len(safe_prior) == len(prior_events):
+        redacted.redacted_tool_events = safe_prior + redacted.redacted_tool_events[len(prior_events):]
     return redacted
 
 
@@ -136,15 +171,18 @@ def run_step_replay(
         if not trace.capabilities.can_replay_step or not trace.tool_definitions:
             skipped += 1
             continue
-        position = find_replay_step_index(trace)
+        position = _replay_position(trace, case.replay_step_index)
         if position is None:
             continue
 
         applicable_ids = set(case.applicable_check_ids)
-        checks = [
+        case_checks = [
             check for check in checks_file.checks
             if not applicable_ids or check.id in applicable_ids
         ]
+        checks = [c for c in case_checks if c.type not in _NOT_REPLAYABLE_CHECK_TYPES]
+        if case_checks and not checks:
+            continue
 
         baseline, cost = _score(evaluate, trace, checks, llm_client)
         original_step = trace.messages[position]

@@ -210,14 +210,11 @@ def detect_capabilities(trace: CanonicalTrace) -> TraceCapabilities:
         m.role == "system" and bool(m.content.strip()) for m in trace.messages
     )
 
-    seen_user_or_tool = False
-    has_assistant_after_user_or_tool = False
-    for m in trace.messages:
-        if m.role in ("user", "tool"):
-            seen_user_or_tool = True
-        elif m.role == "assistant" and seen_user_or_tool:
-            has_assistant_after_user_or_tool = True
-            break
+    msgs = trace.messages
+    has_assistant_after_user_or_tool = any(
+        msgs[i].role == "assistant" and msgs[i - 1].role in ("user", "tool")
+        for i in range(1, len(msgs))
+    )
 
     can_replay_step = has_tool_definitions and has_assistant_after_user_or_tool
 

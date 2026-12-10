@@ -19,6 +19,14 @@ from autoeval.models import (
     ScanSummary,
 )
 
+
+def _utc_iso(value: datetime) -> str:
+    """Normalize timestamps to UTC so stored strings sort chronologically."""
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    return value.astimezone(UTC).isoformat()
+
+
 _SCHEMA = """
 PRAGMA journal_mode=WAL;
 PRAGMA foreign_keys=ON;
@@ -51,10 +59,11 @@ CREATE TABLE IF NOT EXISTS scans (
 );
 
 CREATE TABLE IF NOT EXISTS failure_modes (
-    mode_id TEXT PRIMARY KEY,
+    mode_id TEXT NOT NULL,
     scan_id TEXT NOT NULL,
     status TEXT NOT NULL,
-    payload_json TEXT NOT NULL
+    payload_json TEXT NOT NULL,
+    PRIMARY KEY (scan_id, mode_id)
 );
 
 CREATE TABLE IF NOT EXISTS eval_runs (
@@ -92,6 +101,33 @@ class AutoEvalStore:
     def _init_db(self) -> None:
         with self._connect() as conn:
             conn.executescript(_SCHEMA)
+            self._migrate_failure_modes_pk(conn)
+
+    @staticmethod
+    def _migrate_failure_modes_pk(conn: sqlite3.Connection) -> None:
+        """Older DBs keyed failure_modes by mode_id alone, so new scans clobbered old ones."""
+        pk_cols = [
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(failure_modes)").fetchall()
+            if row["pk"]
+        ]
+        if pk_cols != ["mode_id"]:
+            return
+        conn.executescript(
+            """
+            CREATE TABLE failure_modes_v2 (
+                mode_id TEXT NOT NULL,
+                scan_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                PRIMARY KEY (scan_id, mode_id)
+            );
+            INSERT OR REPLACE INTO failure_modes_v2 (mode_id, scan_id, status, payload_json)
+                SELECT mode_id, scan_id, status, payload_json FROM failure_modes;
+            DROP TABLE failure_modes;
+            ALTER TABLE failure_modes_v2 RENAME TO failure_modes;
+            """
+        )
 
     # ---- Traces ----
 
@@ -112,6 +148,8 @@ class AutoEvalStore:
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(trace_id) DO UPDATE SET
                         session_id = excluded.session_id,
+                        source_platform = excluded.source_platform,
+                        created_at = excluded.created_at,
                         imported_at = excluded.imported_at,
                         can_replay_step = excluded.can_replay_step,
                         pii_redacted_count = excluded.pii_redacted_count,
@@ -121,8 +159,8 @@ class AutoEvalStore:
                         tr.trace_id,
                         tr.session_id,
                         tr.lineage.source_platform,
-                        tr.created_at.isoformat(),
-                        tr.imported_at.isoformat(),
+                        _utc_iso(tr.created_at),
+                        _utc_iso(tr.imported_at),
                         1 if tr.capabilities.can_replay_step else 0,
                         tr.pii_redacted_count,
                         tr.model_dump_json(),
@@ -158,7 +196,7 @@ class AutoEvalStore:
             clauses.append("can_replay_step = 1")
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         lim = f"LIMIT {int(limit)}" if limit is not None else ""
-        sql = f"SELECT payload_json FROM traces {where} ORDER BY created_at DESC {lim}"
+        sql = f"SELECT payload_json FROM traces {where} ORDER BY julianday(created_at) DESC {lim}"
         with self._connect() as conn:
             rows = conn.execute(sql, params).fetchall()
         return [CanonicalTrace.model_validate_json(r["payload_json"]) for r in rows]
@@ -206,7 +244,7 @@ class AutoEvalStore:
         with self._connect() as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO scans (scan_id, created_at, payload_json) VALUES (?, ?, ?)",
-                (summary.scan_id, summary.created_at.isoformat(), summary.model_dump_json()),
+                (summary.scan_id, _utc_iso(summary.created_at), summary.model_dump_json()),
             )
             conn.execute("DELETE FROM failure_modes WHERE scan_id = ?", (summary.scan_id,))
             for mode in summary.failure_modes:
@@ -221,7 +259,7 @@ class AutoEvalStore:
     def get_latest_scan(self) -> ScanSummary | None:
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT payload_json FROM scans ORDER BY created_at DESC LIMIT 1"
+                "SELECT payload_json FROM scans ORDER BY julianday(created_at) DESC LIMIT 1"
             ).fetchone()
         if not row:
             return None
@@ -258,13 +296,13 @@ class AutoEvalStore:
         with self._connect() as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO eval_runs (run_id, created_at, payload_json) VALUES (?, ?, ?)",
-                (summary.run_id, summary.created_at.isoformat(), summary.model_dump_json()),
+                (summary.run_id, _utc_iso(summary.created_at), summary.model_dump_json()),
             )
 
     def get_latest_eval_run(self) -> EvalRunSummary | None:
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT payload_json FROM eval_runs ORDER BY created_at DESC LIMIT 1"
+                "SELECT payload_json FROM eval_runs ORDER BY julianday(created_at) DESC LIMIT 1"
             ).fetchone()
         if not row:
             return None
@@ -274,13 +312,13 @@ class AutoEvalStore:
         with self._connect() as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO replay_runs (replay_id, created_at, payload_json) VALUES (?, ?, ?)",
-                (summary.replay_id, summary.created_at.isoformat(), summary.model_dump_json()),
+                (summary.replay_id, _utc_iso(summary.created_at), summary.model_dump_json()),
             )
 
     def get_latest_replay_run(self) -> ReplaySummary | None:
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT payload_json FROM replay_runs ORDER BY created_at DESC LIMIT 1"
+                "SELECT payload_json FROM replay_runs ORDER BY julianday(created_at) DESC LIMIT 1"
             ).fetchone()
         if not row:
             return None

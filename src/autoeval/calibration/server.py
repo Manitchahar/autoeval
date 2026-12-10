@@ -23,6 +23,7 @@ import random
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -33,6 +34,7 @@ from pydantic import BaseModel, Field
 from autoeval.config import load_config
 from autoeval.llm import LLMClient, build_llm_client
 from autoeval.models import CanonicalTrace, CheckSpec, CheckVerdict, HumanLabel
+from autoeval.redaction import redact_trace
 from autoeval.store import AutoEvalStore
 
 TARGET_LABELS = 30
@@ -119,20 +121,33 @@ def _clip(text: str, n: int = PREVIEW_CHARS) -> str:
     return text if len(text) <= n else text[: n - 1].rstrip() + "…"
 
 
+def _utc_dt(dt: datetime) -> datetime:
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
+def _ensure_redacted(trace: CanonicalTrace) -> CanonicalTrace:
+    if (trace.messages and not trace.redacted_messages) or (
+        trace.tool_events and not trace.redacted_tool_events
+    ):
+        return redact_trace(trace)
+    return trace
+
+
 def _blind_trace(trace: CanonicalTrace) -> dict[str, Any]:
     """The ONLY trace shape sent to the blind review view (no judge data)."""
+    safe = _ensure_redacted(trace)
     return {
-        "trace_id": trace.trace_id,
-        "session_id": trace.session_id,
-        "created_at": trace.created_at.isoformat(),
-        "metrics": trace.metrics.model_dump(mode="json"),
+        "trace_id": safe.trace_id,
+        "session_id": safe.session_id,
+        "created_at": safe.created_at.isoformat(),
+        "metrics": safe.metrics.model_dump(mode="json"),
         "redacted_messages": [
-            m.model_dump(mode="json") for m in trace.effective_messages(redacted=True)
+            m.model_dump(mode="json") for m in safe.effective_messages(redacted=True)
         ],
         "redacted_tool_events": [
-            e.model_dump(mode="json") for e in trace.effective_tool_events(redacted=True)
+            e.model_dump(mode="json") for e in safe.effective_tool_events(redacted=True)
         ],
-        "pii_redacted_count": trace.pii_redacted_count,
+        "pii_redacted_count": safe.pii_redacted_count,
     }
 
 
@@ -140,8 +155,9 @@ def _trace_preview(trace: CanonicalTrace | None) -> dict[str, Any] | None:
     """Compact redacted excerpt for the post-labeling disagreement table."""
     if trace is None:
         return None
+    safe = _ensure_redacted(trace)
     msgs = []
-    for m in trace.effective_messages(redacted=True):
+    for m in safe.effective_messages(redacted=True):
         if m.role == "system":
             continue
         msgs.append(
@@ -164,13 +180,13 @@ def _trace_preview(trace: CanonicalTrace | None) -> dict[str, Any] | None:
             "is_error": e.is_error,
             "error_message": e.error_message,
         }
-        for e in trace.effective_tool_events(redacted=True)
+        for e in safe.effective_tool_events(redacted=True)
     ]
     return {
-        "trace_id": trace.trace_id,
+        "trace_id": safe.trace_id,
         "messages": msgs,
         "tool_events": events,
-        "pii_redacted_count": trace.pii_redacted_count,
+        "pii_redacted_count": safe.pii_redacted_count,
     }
 
 
@@ -264,6 +280,7 @@ class _CalibrationState:
             "n_human_pass": sum(1 for lb in decided if lb.verdict == "pass"),
             "tune_n": len(tune),
             "held_out_n": len(held),
+            "held_out_n_fail": sum(1 for lb in held if lb.verdict == "fail"),
             "target_labels": TARGET_LABELS,
         }
 
@@ -449,7 +466,7 @@ def _build_stats(state: _CalibrationState, check: CheckSpec, prod_sample: int) -
 
     # ---- labeled history (post-labeling only) ------------------------------
     history = []
-    for lb in sorted(labels, key=lambda x: x.created_at, reverse=True)[:HISTORY_LIMIT]:
+    for lb in sorted(labels, key=lambda x: _utc_dt(x.created_at), reverse=True)[:HISTORY_LIMIT]:
         v = judged.get(lb.trace_id)
         split_name = (
             "held_out" if lb.trace_id in held_ids else "tune" if lb.trace_id in tune_ids else "skip"
@@ -661,30 +678,58 @@ def create_calibration_app(root: Path, *, demo: bool = False) -> FastAPI:
         optimizer = _optimizer_mod()
         if not body.new_rubric.strip():
             raise HTTPException(status_code=400, detail="The new rubric is empty.")
-        # Use server-side authoritative preview when available so client cannot spoof Held-Out metrics.
+        # Never trust client-supplied Held-Out metrics: require server preview or evaluate Held-Out authoritatively.
         authoritative = state.last_preview(body.check_id)
-        raw = dict(authoritative or body.preview or {})
-        if not raw:
-            raise HTTPException(status_code=400, detail="No calibration preview to apply.")
-        raw["check_id"] = body.check_id
-
         edited_rubric = body.new_rubric.strip()
-        original_proposed = str(raw.get("new_rubric", "")).strip()
-        if edited_rubric != original_proposed:
-            # Re-evaluate manually edited rubric strictly on Held-Out split before persisting metrics.
+
+        if authoritative is not None:
+            raw = dict(authoritative)
+            raw["check_id"] = body.check_id
+            original_proposed = str(raw.get("new_rubric", "")).strip()
+            if edited_rubric != original_proposed:
+                labels = state.labels(check.id)
+                tune, held = state.split(labels)
+                candidate_check = check.model_copy(update={"rubric": edited_rubric})
+                held_verdicts: dict[str, bool] = {}
+                for lb in held:
+                    tr = state.store.get_trace(lb.trace_id)
+                    if tr is not None:
+                        v = state.evaluate_cached(candidate_check, tr)
+                        held_verdicts[lb.trace_id] = v.passed
+                raw["tune_n"] = len(tune)
+                raw["held_out_n"] = len(held)
+                raw["after_held_out"] = _stats_mod().compute_judge_metrics(held, held_verdicts)
+                raw["new_rubric"] = edited_rubric
+            else:
+                raw["new_rubric"] = original_proposed
+        else:
             labels = state.labels(check.id)
-            _, held = state.split(labels)
+            tune, held = state.split(labels)
+            if not held:
+                raise HTTPException(
+                    status_code=400,
+                    detail="No calibration preview or Held-Out labels available to verify rubric.",
+                )
             candidate_check = check.model_copy(update={"rubric": edited_rubric})
-            held_verdicts: dict[str, bool] = {}
+            held_verdicts = {}
             for lb in held:
                 tr = state.store.get_trace(lb.trace_id)
                 if tr is not None:
                     v = state.evaluate_cached(candidate_check, tr)
                     held_verdicts[lb.trace_id] = v.passed
-            raw["after_held_out"] = _stats_mod().compute_judge_metrics(held, held_verdicts)
-            raw["new_rubric"] = edited_rubric
-        else:
-            raw["new_rubric"] = original_proposed
+            raw = {
+                "check_id": body.check_id,
+                "old_rubric": check.rubric,
+                "new_rubric": edited_rubric,
+                "rationale": "Direct rubric edit verified on Held-Out split.",
+                "tune_n": len(tune),
+                "held_out_n": len(held),
+                "before_held_out": {},
+                "after_held_out": _stats_mod().compute_judge_metrics(held, held_verdicts),
+                "tune_disagreements_used": 0,
+                "improved_on_held_out": False,
+                "unified_diff": "",
+            }
 
         try:
             preview = optimizer.CalibrationPreview.model_validate(raw)
