@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from pathlib import Path
 
@@ -142,8 +143,18 @@ def build_regression_set(
     policy_text: str = "",
     policy_path: str | None = None,
     max_cases: int = 50,
+    max_per_mode: int | None = None,
 ) -> RegressionSet:
-    """Build a balanced, deduplicated, policy-backed RegressionSet."""
+    """Build a balanced, deduplicated, policy-backed RegressionSet.
+
+    ``max_per_mode`` caps how many failure cases any one failure mode may
+    contribute (default: 20% of ``max_cases``, at least 1), so one common mode
+    cannot dominate the regression pass rate.
+    """
+    if max_per_mode is None:
+        max_per_mode = max(1, math.ceil(max_cases * 0.2))
+    if max_per_mode < 1:
+        raise ValueError("max_per_mode must be at least 1")
     accepted = [m for m in modes if m.status == "accepted"]
     target_modes = accepted if accepted else [m for m in modes if m.status not in ("dropped", "merged")]
     modes_by_id = {m.mode_id: m for m in target_modes}
@@ -192,11 +203,17 @@ def build_regression_set(
 
     selected: list[tuple[CanonicalTrace, str]] = []
     selected_ids: set[str] = set()
+    mode_counts: dict[str, int] = {}
 
     def add_case(tr: CanonicalTrace, bucket: str) -> None:
         if tr.trace_id not in selected_ids and len(selected) < max_cases:
             selected.append((tr, bucket))
             selected_ids.add(tr.trace_id)
+            for mid in trace_to_modes.get(tr.trace_id, []):
+                mode_counts[mid] = mode_counts.get(mid, 0) + 1
+
+    def mode_capped(tr: CanonicalTrace) -> bool:
+        return any(mode_counts.get(mid, 0) >= max_per_mode for mid in trace_to_modes.get(tr.trace_id, []))
 
     # 1. Guarantee coverage of every target failure mode first
     traces_by_id = {t.trace_id: t for t in traces}
@@ -229,6 +246,8 @@ def build_regression_set(
             add_case(edge_pool[e_idx], "edge")
             e_idx += 1
             progressed = True
+        while f_idx < len(failure_pool) and mode_capped(failure_pool[f_idx]):
+            f_idx += 1
         if f_idx < len(failure_pool) and len(selected) < max_cases:
             add_case(failure_pool[f_idx], "failure")
             f_idx += 1

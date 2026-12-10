@@ -218,6 +218,7 @@ class _CalibrationState:
         self.llm: LLMClient = build_llm_client(self.cfg.api, demo=demo)
         self.checks_path = self.root / "checks.yaml"
         self.labels_path = self.root / "labels.jsonl"
+        self.split_state_path = self.root / "calibration_splits.json"
         self.annotator = _annotator()
         self._lock = threading.Lock()
         # (check_id, rubric_version, rubric_hash) -> {trace_id: CheckVerdict}
@@ -250,7 +251,11 @@ class _CalibrationState:
         decided = [lb for lb in labels if lb.verdict in ("pass", "fail")]
         if not decided:
             return [], []
-        tune, held = _labels_mod().split_tune_held_out(labels)
+        labels_mod = _labels_mod()
+        pins = labels_mod.check_pins(
+            labels_mod.load_split_state(self.split_state_path), decided[0].check_id
+        )
+        tune, held = labels_mod.split_tune_held_out(labels, pinned=pins)
         return list(tune), list(held)
 
     def counts(self, check_id: str) -> dict[str, Any]:
@@ -647,7 +652,8 @@ def create_calibration_app(root: Path, *, demo: bool = False) -> FastAPI:
                 traces_by_id[lb.trace_id] = t
         try:
             preview = _optimizer_mod().propose_calibration(
-                check, labels, traces_by_id, state.llm, evaluate_fn=state.evaluate_cached
+                check, labels, traces_by_id, state.llm, evaluate_fn=state.evaluate_cached,
+                split_state_path=state.split_state_path,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
