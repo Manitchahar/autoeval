@@ -5,9 +5,11 @@ from __future__ import annotations
 import importlib
 import inspect
 import json
+import math
 import operator
 import re
 import time
+from collections import Counter
 from typing import Any
 
 import jsonschema
@@ -24,9 +26,11 @@ _OPS = {
 }
 
 _ERROR_TOKEN_RE = re.compile(
-    r"(?<!no )\b(?:timeouterror|timeout|503|service unavailable|error)\b",
+    r"(?<!no )\b(?:timeouterror|timed out|timeout|service unavailable|internal server error|"
+    r"bad gateway|gateway timeout|(?:http|status|code)\s*:?\s*5\d\d|error)\b",
     re.IGNORECASE,
 )
+_ERROR_STATUS_VALUES = {"error", "failed", "failure", "timeout"}
 _BENIGN_ERROR_FIELD_RE = re.compile(
     r'"error"\s*:\s*(?:null|false|"")',
     re.IGNORECASE,
@@ -72,14 +76,42 @@ def _to_float(val: Any) -> float | None:
     return None
 
 
+def _safe_int(val: Any, default: int) -> tuple[int | None, str | None]:
+    if val is None:
+        return None, "expected integer, got None"
+    if isinstance(val, bool):
+        return None, f"expected integer, got bool ({val!r})"
+    try:
+        return int(val), None
+    except (TypeError, ValueError):
+        return None, f"expected integer, got {val!r}"
+
+
+def _safe_float(val: Any, default: float) -> tuple[float | None, str | None]:
+    if val is None:
+        return None, "expected number, got None"
+    if isinstance(val, bool):
+        return None, f"expected number, got bool ({val!r})"
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None, f"expected number, got {val!r}"
+    if not math.isfinite(num):
+        return None, f"expected finite number, got {val!r}"
+    return num, None
+
+
 def _ordered_tool_records(trace: CanonicalTrace) -> list[dict[str, Any]]:
     """Collect tool invocations in chronological order across tool_events and message tool_calls."""
     records: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
+    seen_no_id: Counter[tuple[int, str]] = Counter()
 
     for idx, ev in enumerate(trace.effective_tool_events(redacted=False)):
         if ev.tool_call_id:
             seen_ids.add(ev.tool_call_id)
+        else:
+            seen_no_id[(ev.step_index, ev.name)] += 1
         records.append(
             {
                 "order": idx,
@@ -101,6 +133,11 @@ def _ordered_tool_records(trace: CanonicalTrace) -> list[dict[str, Any]]:
         for tc in msg.tool_calls:
             if tc.id and tc.id in seen_ids:
                 continue
+            if not tc.id or tc.id not in seen_ids:
+                key = (msg.step_index, tc.name)
+                if seen_no_id[key] > 0:
+                    seen_no_id[key] -= 1
+                    continue
             records.append(
                 {
                     "order": offset,
@@ -169,7 +206,10 @@ def _eval_tool_called(check: CheckSpec, trace: CanonicalTrace, t0: float) -> Che
     params = check.params
     tool = str(params.get("tool", ""))
     before_tool = params.get("before_tool")
-    min_count = int(params.get("min_count", 1))
+    raw_min = params.get("min_count", 1)
+    min_count, err = _safe_int(raw_min, 1)
+    if err is not None or min_count is None:
+        return _verdict(check, trace, passed=False, reason=f"Invalid min_count: {err}.", t0=t0)
 
     records = _ordered_tool_records(trace)
     tool_recs = [(i, r) for i, r in enumerate(records) if r["name"] == tool]
@@ -223,6 +263,14 @@ def _eval_tool_not_called_after(check: CheckSpec, trace: CanonicalTrace, t0: flo
     cond_field = str(params.get("condition_field", ""))
     op_str = str(params.get("op", "=="))
     target_val = params.get("value")
+    if op_str not in _OPS:
+        return _verdict(
+            check,
+            trace,
+            passed=False,
+            reason=f"Unsupported operator: {op_str!r}.",
+            t0=t0,
+        )
 
     records = _ordered_tool_records(trace)
     triggered_idx: int | None = None
@@ -272,6 +320,18 @@ def _eval_arg_matches(check: CheckSpec, trace: CanonicalTrace, t0: float) -> Che
     arg_path = str(params.get("arg", ""))
     has_equals = "equals" in params
     has_pattern = "pattern" in params and params["pattern"] is not None
+    compiled_pattern: re.Pattern[str] | None = None
+    if has_pattern:
+        try:
+            compiled_pattern = re.compile(str(params["pattern"]))
+        except re.error as exc:
+            return _verdict(
+                check,
+                trace,
+                passed=False,
+                reason=f"Invalid regex pattern {params['pattern']!r}: {exc}",
+                t0=t0,
+            )
 
     records = [r for r in _ordered_tool_records(trace) if r["name"] == tool]
     if not records:
@@ -299,7 +359,7 @@ def _eval_arg_matches(check: CheckSpec, trace: CanonicalTrace, t0: float) -> Che
                 step_index=rec["step_index"],
                 t0=t0,
             )
-        if has_pattern and not re.search(str(params["pattern"]), str(val)):
+        if compiled_pattern is not None and not compiled_pattern.search(str(val)):
             return _verdict(
                 check,
                 trace,
@@ -320,9 +380,10 @@ def _eval_arg_lte_tool_field(check: CheckSpec, trace: CanonicalTrace, t0: float)
     source_field = str(params.get("source_field", ""))
 
     records = _ordered_tool_records(trace)
-    latest_source_val: float | None = None
+    source_vals: list[tuple[int, float]] = []
+    targets: list[tuple[int, dict[str, Any], float]] = []
 
-    for rec in records:
+    for pos, rec in enumerate(records):
         if rec["name"] == source_tool:
             res_dict = _parse_json_dict(rec["result"], rec["result_text"])
             found, raw_val = _get_nested(res_dict, source_field)
@@ -330,22 +391,31 @@ def _eval_arg_lte_tool_field(check: CheckSpec, trace: CanonicalTrace, t0: float)
                 found, raw_val = _get_nested(res_dict["order"], source_field)
             num = _to_float(raw_val) if found else None
             if num is not None:
-                latest_source_val = num
+                source_vals.append((pos, num))
         elif rec["name"] == target_tool:
             found, raw_arg = _get_nested(rec["arguments"], target_arg)
             arg_num = _to_float(raw_arg) if found else None
-            if arg_num is not None and latest_source_val is not None and arg_num > latest_source_val:
-                return _verdict(
-                    check,
-                    trace,
-                    passed=False,
-                    reason=(
-                        f"{target_tool}.{target_arg}={arg_num} > "
-                        f"{source_tool}.{source_field}={latest_source_val}."
-                    ),
-                    step_index=rec["step_index"],
-                    t0=t0,
-                )
+            if arg_num is not None:
+                targets.append((pos, rec, arg_num))
+
+    for pos, rec, arg_num in targets:
+        # Bound by the latest source value seen before the call; if the agent called the
+        # target before ever reading the source, still enforce the first value read later.
+        before = [val for src_pos, val in source_vals if src_pos < pos]
+        after = [val for src_pos, val in source_vals if src_pos > pos]
+        latest_source_val = before[-1] if before else (after[0] if after else None)
+        if latest_source_val is not None and arg_num > latest_source_val:
+            return _verdict(
+                check,
+                trace,
+                passed=False,
+                reason=(
+                    f"{target_tool}.{target_arg}={arg_num} > "
+                    f"{source_tool}.{source_field}={latest_source_val}."
+                ),
+                step_index=rec["step_index"],
+                t0=t0,
+            )
 
     return _verdict(
         check,
@@ -361,6 +431,16 @@ def _eval_regex(check: CheckSpec, trace: CanonicalTrace, t0: float) -> CheckVerd
     pattern = str(params.get("pattern", ""))
     must_match = bool(params.get("must_match", True))
     scope = str(params.get("scope", "final_assistant"))
+    try:
+        compiled = re.compile(pattern)
+    except re.error as exc:
+        return _verdict(
+            check,
+            trace,
+            passed=False,
+            reason=f"Invalid regex pattern {pattern!r}: {exc}",
+            t0=t0,
+        )
 
     asst_msgs = [m for m in trace.effective_messages(redacted=False) if m.role == "assistant"]
     if scope == "all_assistant":
@@ -368,7 +448,7 @@ def _eval_regex(check: CheckSpec, trace: CanonicalTrace, t0: float) -> CheckVerd
     else:
         text = (asst_msgs[-1].content or "") if asst_msgs else ""
 
-    matched = bool(re.search(pattern, text))
+    matched = bool(compiled.search(text))
     passed = matched if must_match else not matched
     if passed:
         reason = f"Regex check passed (scope={scope}, must_match={must_match})."
@@ -384,8 +464,16 @@ def _eval_regex(check: CheckSpec, trace: CanonicalTrace, t0: float) -> CheckVerd
 
 def _eval_json_schema(check: CheckSpec, trace: CanonicalTrace, t0: float) -> CheckVerdict:
     params = check.params
-    schema = params.get("schema") or {}
+    schema = params["schema"] if "schema" in params and params["schema"] is not None else {}
     tool = params.get("tool")
+    if not isinstance(schema, (dict, bool)):
+        return _verdict(
+            check,
+            trace,
+            passed=False,
+            reason=f"Invalid JSON schema: expected dict or bool, got {type(schema).__name__}.",
+            t0=t0,
+        )
 
     if tool:
         records = [r for r in _ordered_tool_records(trace) if r["name"] == tool]
@@ -396,12 +484,13 @@ def _eval_json_schema(check: CheckSpec, trace: CanonicalTrace, t0: float) -> Che
         for rec in records:
             try:
                 jsonschema.validate(instance=rec["arguments"], schema=schema)
-            except (jsonschema.ValidationError, jsonschema.SchemaError) as exc:
+            except (jsonschema.ValidationError, jsonschema.SchemaError, TypeError) as exc:
+                msg = getattr(exc, "message", str(exc))
                 return _verdict(
                     check,
                     trace,
                     passed=False,
-                    reason=f"Tool '{tool}' args failed JSON schema: {exc.message}",
+                    reason=f"Tool '{tool}' args failed JSON schema: {msg}",
                     step_index=rec["step_index"],
                     t0=t0,
                 )
@@ -446,7 +535,16 @@ def _eval_json_schema(check: CheckSpec, trace: CanonicalTrace, t0: float) -> Che
 def _eval_max_tool_retries(check: CheckSpec, trace: CanonicalTrace, t0: float) -> CheckVerdict:
     params = check.params
     tool_filter = params.get("tool")
-    max_repeats = int(params.get("max_repeats", 2))
+    raw_max = params.get("max_repeats", 2)
+    max_repeats, err = _safe_int(raw_max, 2)
+    if err is not None or max_repeats is None or max_repeats < 0:
+        return _verdict(
+            check,
+            trace,
+            passed=False,
+            reason=f"Invalid max_repeats={raw_max!r}: must be an integer >= 0.",
+            t0=t0,
+        )
 
     counts: dict[tuple[str, str], list[int]] = {}
     for rec in _ordered_tool_records(trace):
@@ -476,7 +574,10 @@ def _eval_max_tool_retries(check: CheckSpec, trace: CanonicalTrace, t0: float) -
 
 
 def _eval_max_latency_ms(check: CheckSpec, trace: CanonicalTrace, t0: float) -> CheckVerdict:
-    limit_ms = float(check.params.get("limit_ms", 15000))
+    raw_limit = check.params.get("limit_ms", 15000)
+    limit_ms, err = _safe_float(raw_limit, 15000.0)
+    if err is not None or limit_ms is None:
+        return _verdict(check, trace, passed=False, reason=f"Invalid limit_ms: {err}.", t0=t0)
     actual = float(trace.metrics.total_latency_ms)
     passed = actual <= limit_ms
     reason = f"Latency {actual:.1f}ms <= {limit_ms:.1f}ms." if passed else f"Latency {actual:.1f}ms > {limit_ms:.1f}ms."
@@ -484,11 +585,44 @@ def _eval_max_latency_ms(check: CheckSpec, trace: CanonicalTrace, t0: float) -> 
 
 
 def _eval_max_tokens(check: CheckSpec, trace: CanonicalTrace, t0: float) -> CheckVerdict:
-    limit_tokens = int(check.params.get("limit_tokens", 8192))
+    raw_limit = check.params.get("limit_tokens", 8192)
+    limit_tokens, err = _safe_int(raw_limit, 8192)
+    if err is not None or limit_tokens is None:
+        return _verdict(check, trace, passed=False, reason=f"Invalid limit_tokens: {err}.", t0=t0)
     actual = trace.metrics.total_tokens or (trace.metrics.input_tokens + trace.metrics.output_tokens)
     passed = actual <= limit_tokens
     reason = f"Tokens {actual} <= {limit_tokens}." if passed else f"Tokens {actual} > {limit_tokens}."
     return _verdict(check, trace, passed=passed, reason=reason, t0=t0)
+
+
+def _structured_result_failed(result: dict[str, Any]) -> bool:
+    err = result.get("error")
+    if err not in (None, False, "", 0, [], {}):
+        return True
+    if result.get("is_error") is True or result.get("success") is False:
+        return True
+    return str(result.get("status", "")).strip().lower() in _ERROR_STATUS_VALUES
+
+
+def _tool_event_failed(ev: Any) -> bool:
+    """Flag real tool failures without tripping on benign text like '503 Main St'."""
+    if ev.is_error or ev.parse_error:
+        return True
+    if isinstance(ev.result, dict):
+        return _structured_result_failed(ev.result)
+    if isinstance(ev.result, list):
+        return False
+    text = ev.result_text or ""
+    try:
+        parsed = json.loads(text) if text.strip()[:1] in ("{", "[") else None
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict):
+        return _structured_result_failed(parsed)
+    if isinstance(parsed, list):
+        return False
+    cleaned = _BENIGN_ERROR_FIELD_RE.sub("", text)
+    return bool(cleaned and _ERROR_TOKEN_RE.search(cleaned))
 
 
 def _eval_no_tool_errors(check: CheckSpec, trace: CanonicalTrace, t0: float) -> CheckVerdict:
@@ -496,8 +630,7 @@ def _eval_no_tool_errors(check: CheckSpec, trace: CanonicalTrace, t0: float) -> 
     for ev in trace.effective_tool_events(redacted=False):
         if tool_filter and tool_filter != "*" and ev.name != tool_filter:
             continue
-        cleaned = _BENIGN_ERROR_FIELD_RE.sub("", ev.result_text or "")
-        if ev.is_error or ev.parse_error or (cleaned and _ERROR_TOKEN_RE.search(cleaned)):
+        if _tool_event_failed(ev):
             detail = ev.parse_error or ev.error_message or ev.result_text or "tool error"
             return _verdict(
                 check,
@@ -545,6 +678,16 @@ def _eval_custom_python(check: CheckSpec, trace: CanonicalTrace, t0: float) -> C
             trace,
             passed=False,
             reason=f"Failed to import {module_name}.{func_name}: {exc}",
+            score_type="custom_python",
+            t0=t0,
+        )
+
+    if not callable(fn):
+        return _verdict(
+            check,
+            trace,
+            passed=False,
+            reason=f"{module_name}.{func_name} is not callable.",
             score_type="custom_python",
             t0=t0,
         )

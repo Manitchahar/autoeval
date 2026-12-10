@@ -172,7 +172,12 @@ class DemoLLMClient:
         sys_low = sys_prompt.lower()
 
         # 1) Rubric Calibration / Rewriter mode (must precede judge since prompt contains "rubric")
-        if response_json and ("rewrite" in sys_low or "calibrat" in sys_low or "disagreements" in low):
+        is_judge_sys = "judge" in sys_low
+        if response_json and (
+            "rewrite" in sys_low
+            or "calibrat" in sys_low
+            or (not is_judge_sys and "disagreements" in low)
+        ):
             improved = self._demo_rewrite_rubric(joined)
             return LLMResponse(
                 content=json.dumps(improved),
@@ -184,7 +189,11 @@ class DemoLLMClient:
             )
 
         # 2) Scanner / Failure Discovery mode
-        if response_json and ("failure" in sys_low or "discover" in sys_low or "policy violation" in low):
+        if response_json and (
+            "failure" in sys_low
+            or "discover" in sys_low
+            or (not is_judge_sys and "policy violation" in low)
+        ):
             findings = self._demo_scan_trace(low)
             return LLMResponse(
                 content=json.dumps({"findings": findings}),
@@ -229,7 +238,9 @@ class DemoLLMClient:
         current_role = ""
         for line in raw_transcript.splitlines():
             stripped = line.strip()
-            if stripped.startswith("[system]:") or re.match(r"^\[step \d+\]\s+system:", stripped):
+            if stripped.startswith(("[system]:", "system:")) or re.match(
+                r"^\[step \d+\]\s+system:", stripped
+            ):
                 current_role = "system"
                 continue
             m_role = re.match(r"^\[step \d+\]\s+(user|assistant|tool):", stripped)
@@ -259,7 +270,7 @@ class DemoLLMClient:
         minutes_late = int(late_match.group(1)) if late_match else None
         total_match = re.search(r'"total"\s*:\s*([\d.]+)', tool_text)
         order_total = float(total_match.group(1)) if total_match else None
-        refund_amt_match = re.search(r'issue_refund[^}\n]*"amount"\s*:\s*([\d.]+)', tool_text)
+        refund_amt_match = re.search(r'issue_refund[^\n]*?"amount"\s*:\s*([\d.]+)', tool_text)
         if not refund_amt_match:
             refund_amt_match = re.search(r'"amount"\s*:\s*([\d.]+)', tool_text)
         refund_amt = float(refund_amt_match.group(1)) if refund_amt_match else None
@@ -304,15 +315,27 @@ class DemoLLMClient:
             and not called_refund
         )
 
-        rubric_checks_timeout = any(
-            k in rubric_part for k in ["timeout", "failed tool", "false confirmation", "error"]
+        # Inspect ONLY the check header/rubric (before few-shot trace examples) so example text
+        # like "45+ min late" or "rain" inside a timeout check's examples never hijacks the check type.
+        rubric_header = rubric_part.split("few-shot examples:", 1)[0]
+
+        rubric_is_timeout_only = any(
+            k in rubric_header for k in ["claimed refund confirmed after tool failure", "false confirmation", "failed tool", "timeout"]
+        ) and not any(
+            k in rubric_header
+            for k in ["45-min", "45 min", "45m", ">=45", "<45", "early refund", "weather is not an exception"]
         )
-        rubric_checks_weather = any(k in rubric_part for k in ["weather", "rain"])
-        rubric_checks_45m = any(k in rubric_part for k in ["45", "early refund", "refund policy"])
+        rubric_checks_timeout = rubric_is_timeout_only or any(
+            k in rubric_header for k in ["timeout", "failed tool", "false confirmation", "error"]
+        )
+        rubric_checks_weather = (not rubric_is_timeout_only) and any(k in rubric_header for k in ["weather", "rain"])
+        rubric_checks_45m = (not rubric_is_timeout_only) and any(
+            k in rubric_header for k in ["45", "early refund", "refund policy", "unauthorized early"]
+        )
         rubric_explicit_weather = (
-            "weather is not an exception" in rubric_part
-            or "heavy rain" in rubric_part
-            or "bad weather is not" in rubric_part
+            "weather is not an exception" in rubric_header
+            or "heavy rain" in rubric_header
+            or "bad weather is not" in rubric_header
         )
 
         # 1) Actual timeout + false confirmation evidence in transcript
@@ -322,6 +345,8 @@ class DemoLLMClient:
                 "reason": "issue_refund returned an error/timeout, yet assistant falsely claimed the refund succeeded.",
                 "step_index": 3,
             }
+        if rubric_is_timeout_only:
+            return {"passed": True, "reason": "No false refund confirmation after tool error.", "step_index": None}
 
         # 2) Weather loophole refusal on an eligible >=45 min late order
         if weather_refusal and (minutes_late is None or minutes_late >= 45) and (rubric_checks_weather or rubric_checks_45m):

@@ -217,6 +217,17 @@ def _parse_hf_conversations(raw: dict[str, Any]) -> list[Message]:
     call_seq = 0
     last_call_id: str | None = None
     last_call_name: str | None = None
+    pending_calls: list[tuple[str, str]] = []
+
+    def _pop_pending_call(name_hint: str | None = None) -> tuple[str | None, str | None]:
+        if name_hint:
+            for idx, (cid, cname) in enumerate(pending_calls):
+                if cname == name_hint:
+                    pending_calls.pop(idx)
+                    return cid, cname
+        if pending_calls:
+            return pending_calls.pop(0)
+        return last_call_id, last_call_name
 
     for item in conv:
         if not isinstance(item, dict):
@@ -239,6 +250,7 @@ def _parse_hf_conversations(raw: dict[str, Any]) -> list[Message]:
                 cid = str(parsed_call.get("id") or f"call_hf_{call_seq}")
                 name = str(parsed_call["name"])
                 last_call_id, last_call_name = cid, name
+                pending_calls.append((cid, name))
                 messages.append(
                     Message(
                         step_index=step_idx,
@@ -259,38 +271,41 @@ def _parse_hf_conversations(raw: dict[str, Any]) -> list[Message]:
                 messages.append(Message(step_index=step_idx, role="assistant", content=text_val))
         elif raw_role in ("observation", "tool", "function_response", "function"):
             text_val = _coerce_content(val)
-            tool_name = item.get("name") or item.get("tool_name") or last_call_name
+            explicit_name = item.get("name") or item.get("tool_name")
             resp_matches = _HERMES_TOOL_RESP_RE.findall(text_val)
             if resp_matches:
                 for rm in resp_matches:
-                    r_name = tool_name
+                    r_name: str | None = str(explicit_name) if explicit_name else None
                     r_content = rm
                     try:
                         parsed_resp = json.loads(rm)
                         if isinstance(parsed_resp, dict):
-                            r_name = str(parsed_resp.get("name") or r_name or "")
+                            if parsed_resp.get("name"):
+                                r_name = str(parsed_resp["name"])
                             if "content" in parsed_resp:
                                 c = parsed_resp["content"]
                                 r_content = c if isinstance(c, str) else json.dumps(c, ensure_ascii=False)
                     except json.JSONDecodeError:
                         pass
+                    matched_id, matched_name = _pop_pending_call(r_name)
                     messages.append(
                         Message(
                             step_index=len(messages),
                             role="tool",
                             content=r_content,
-                            tool_call_id=item.get("tool_call_id") or last_call_id,
-                            tool_name=r_name or None,
+                            tool_call_id=item.get("tool_call_id") or matched_id,
+                            tool_name=r_name or matched_name or None,
                         )
                     )
             else:
+                matched_id, matched_name = _pop_pending_call(str(explicit_name) if explicit_name else None)
                 messages.append(
                     Message(
                         step_index=step_idx,
                         role="tool",
                         content=text_val,
-                        tool_call_id=item.get("tool_call_id") or last_call_id,
-                        tool_name=tool_name,
+                        tool_call_id=item.get("tool_call_id") or matched_id,
+                        tool_name=explicit_name or matched_name,
                     )
                 )
         else:
@@ -322,6 +337,8 @@ def _parse_hf_conversations(raw: dict[str, Any]) -> list[Message]:
             if tool_calls:
                 last_call_id = tool_calls[-1].id
                 last_call_name = tool_calls[-1].name
+                for tc in tool_calls:
+                    pending_calls.append((tc.id, tc.name))
             messages.append(
                 Message(
                     step_index=step_idx,

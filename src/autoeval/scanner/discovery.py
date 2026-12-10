@@ -12,7 +12,7 @@ from uuid import uuid4
 from autoeval.config import reports_dir, workspace_dir
 from autoeval.llm import DemoLLMClient, LLMClient
 from autoeval.models import CanonicalTrace, FailureFinding, FailureMode, ScanSummary
-from autoeval.redaction import redact_trace
+from autoeval.redaction import redact_trace, redacted_system_prompt
 from autoeval.scanner.deterministic import scan_all_deterministic
 from autoeval.store import AutoEvalStore
 
@@ -36,14 +36,13 @@ def _normalize_rule_id(rule_id: str) -> str:
 
 def format_redacted_trace_summary(trace: CanonicalTrace) -> str:
     """Format a redacted trace into a compact transcript for discovery/judging."""
-    safe_trace = (
-        trace
-        if trace.redacted_messages or not trace.messages
-        else redact_trace(trace)
+    needs_redaction = (bool(trace.messages) and not trace.redacted_messages) or (
+        bool(trace.tool_events) and not trace.redacted_tool_events
     )
+    safe_trace = redact_trace(trace) if needs_redaction else trace
     lines: list[str] = [f"TRACE {safe_trace.trace_id}"]
     if safe_trace.system_prompt:
-        lines.append(f"[system]: {safe_trace.system_prompt[:400]}")
+        lines.append(f"[system]: {redacted_system_prompt(safe_trace)[:400]}")
 
     for msg in safe_trace.effective_messages(redacted=True):
         lines.append(f"[step {msg.step_index}] {msg.role.upper()}: {msg.content}")
@@ -333,28 +332,24 @@ def _sample_for_pass2(
     max_traces: int,
 ) -> list[CanonicalTrace]:
     """Select up to `max_traces` spread across deterministic hits and the full timeline."""
+    if max_traces <= 0 or not traces:
+        return []
     if len(traces) <= max_traces:
-        return traces
+        return list(traces)
     flagged_ids = {f.trace_id for f in det_findings}
     selected: list[CanonicalTrace] = []
-    seen: set[str] = set()
+    n = len(traces)
 
-    # Take up to half the Pass 2 budget from evenly spaced traces across the full corpus
-    # so bugs distributed anywhere in time are guaranteed representation.
-    step = len(traces) / max_traces
+    # Partition the timeline into `max_traces` disjoint integer strata [start, end).
+    # Within each stratum, prefer a deterministic-flagged trace if present so flagged
+    # traces are guaranteed representation without evicting any other stratum.
     for i in range(max_traces):
-        tr = traces[min(int(i * step), len(traces) - 1)]
-        if tr.trace_id not in seen:
-            selected.append(tr)
-            seen.add(tr.trace_id)
-
-    # Ensure at least some deterministic-flagged traces are included for cross-check
-    if flagged_ids and not any(t.trace_id in flagged_ids for t in selected):
-        for tr in traces:
-            if tr.trace_id in flagged_ids and tr.trace_id not in seen:
-                selected[-1] = tr
-                break
-    return selected[:max_traces]
+        start = i * n // max_traces
+        end = (i + 1) * n // max_traces
+        stratum = traces[start:end]
+        pick = next((tr for tr in stratum if tr.trace_id in flagged_ids), stratum[0])
+        selected.append(pick)
+    return selected
 
 
 def run_scan(
@@ -370,7 +365,9 @@ def run_scan(
     """Run deterministic + LLM/harness failure discovery and cluster into FailureModes."""
     all_raw_traces = store.list_traces()
     redacted_traces = [
-        t if (t.redacted_messages or not t.messages) else redact_trace(t)
+        t
+        if (not t.messages or t.redacted_messages) and (not t.tool_events or t.redacted_tool_events)
+        else redact_trace(t)
         for t in all_raw_traces
     ]
 

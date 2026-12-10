@@ -63,8 +63,12 @@ def _compute_prod_pass_rate(
     # Rogan-Gladen correction applies directly to a single calibrated LLM judge.
     if len(checks) == 1 and len(calibrated_judges) == 1:
         cal = calibrated_judges[0].calibration
-        cal_fail = cal.held_out_n_fail or (cal.held_out_n // 2)
-        cal_pass = cal.held_out_n_pass or (cal.held_out_n - cal_fail)
+        if cal.held_out_n_fail == 0 and cal.held_out_n_pass == 0 and cal.held_out_n > 0:
+            cal_fail = cal.held_out_n // 2
+            cal_pass = cal.held_out_n - cal_fail
+        else:
+            cal_fail = cal.held_out_n_fail
+            cal_pass = cal.held_out_n_pass
         return estimate_pass_rate(
             raw_pass_count,
             n_evaluated,
@@ -109,10 +113,20 @@ def run_evals(
 
     prod_passed_count = 0
     all_verdicts: list[CheckVerdict] = []
+    # A trace can land in both pools; judge it once and count its verdicts once so
+    # per-check rates and write-back never double-count the overlap.
+    verdict_cache: dict[str, list[CheckVerdict]] = {}
+
+    def _verdicts_for(trace: CanonicalTrace) -> list[CheckVerdict]:
+        cached = verdict_cache.get(trace.trace_id)
+        if cached is None:
+            cached = evaluate_trace(trace, checks, llm_client)
+            verdict_cache[trace.trace_id] = cached
+            all_verdicts.extend(cached)
+        return cached
 
     for tr in prod_sample:
-        tr_verdicts = evaluate_trace(tr, checks, llm_client)
-        all_verdicts.extend(tr_verdicts)
+        tr_verdicts = _verdicts_for(tr)
         if all(v.passed for v in tr_verdicts):
             prod_passed_count += 1
 
@@ -128,8 +142,7 @@ def run_evals(
                 continue
             traces_by_id[tr.trace_id] = tr
             reg_n += 1
-            tr_verdicts = evaluate_trace(tr, checks, llm_client)
-            all_verdicts.extend(tr_verdicts)
+            tr_verdicts = _verdicts_for(tr)
             if all(v.passed for v in tr_verdicts):
                 reg_passed += 1
 

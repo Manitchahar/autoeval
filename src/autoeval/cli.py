@@ -419,6 +419,7 @@ def replay(
     step: bool = typer.Option(True, "--step/--no-step", help="Run next-step replay on captured history"),
     prompt: Path | None = typer.Option(None, "--prompt", help="Path to candidate system prompt file"),
     model: str | None = typer.Option(None, "--model", help="Candidate model override"),
+    trace: str | None = typer.Option(None, "--trace", help="Replay only a single trace_id"),
     k: int = typer.Option(3, "--k", min=1, max=20, help="Number of trials per case"),
     demo: bool = typer.Option(False, "--demo", help="Use DemoLLMClient"),
     root: Path | None = typer.Option(None, "--root", hidden=True),
@@ -433,6 +434,25 @@ def replay(
     store = AutoEvalStore(root=base)
     checks_file = load_checks(base / "checks.yaml")
     reg_set = load_regression_set(base / "regression_set.json")
+
+    if trace:
+        matched = [c for c in reg_set.cases if c.trace_id == trace]
+        if not matched:
+            found = store.get_trace(trace)
+            if found is None:
+                raise typer.BadParameter(f"Trace not found: {trace}")
+            from autoeval.models import RegressionCase
+            from autoeval.replay.step_replay import find_replay_step_index
+
+            matched = [
+                RegressionCase(
+                    case_id=f"case-{found.trace_id}",
+                    trace_id=found.trace_id,
+                    bucket="failure",
+                    replay_step_index=find_replay_step_index(found),
+                )
+            ]
+        reg_set = reg_set.model_copy(update={"cases": matched})
 
     new_prompt_text: str | None = None
     prompt_source = "original"
@@ -457,9 +477,27 @@ def replay(
 
     delta = (summary.new_pass_rate - summary.baseline_pass_rate) * 100.0
     sign = "+" if delta >= 0 else ""
+    case_word = "case" if summary.eligible_cases == 1 else "cases"
+    skipped_note = (
+        f" ([dim]{summary.skipped_missing_tools} skipped: missing tool_definitions[/dim])"
+        if summary.skipped_missing_tools
+        else ""
+    )
     console.print(
-        f"Replayed [bold]{summary.eligible_cases}[/bold] eligible cases "
-        f"([dim]{summary.skipped_missing_tools} skipped: missing tool_definitions[/dim]), k={summary.k_trials} trials"
+        f"Replayed [bold]{summary.eligible_cases}[/bold] eligible {case_word}"
+        f"{skipped_note}, k={summary.k_trials} trials"
+    )
+    base_traces = [
+        t for t in (store.get_trace(d.trace_id) for d in summary.case_diffs) if t is not None
+    ]
+    base_lats = [t.metrics.total_latency_ms for t in base_traces if t.metrics.total_latency_ms]
+    base_lat_str = f"{sum(base_lats) / len(base_lats):.0f} ms" if base_lats else "—"
+    base_cost = sum(t.metrics.cost_usd for t in base_traces if t.metrics.cost_usd)
+    base_cost_str = f"${base_cost:.4f}" if base_cost > 0 else "—"
+    lat_delta_str = (
+        f"{summary.avg_latency_ms - (sum(base_lats) / len(base_lats)):+.0f} ms"
+        if base_lats and summary.avg_latency_ms
+        else "—"
     )
     table = Table(show_header=True)
     table.add_column("Metric", style="bold")
@@ -472,8 +510,13 @@ def replay(
         f"{summary.new_pass_rate * 100:.1f}% ± {summary.new_pass_std * 100:.1f}%",
         f"[green]{sign}{delta:.1f}%[/green]" if delta >= 0 else f"[red]{sign}{delta:.1f}%[/red]",
     )
-    table.add_row("Avg Latency", "—", f"{summary.avg_latency_ms:.0f} ms", "—")
-    table.add_row("Total Cost", "—", f"${summary.total_cost_usd:.4f}", "—")
+    if isinstance(llm_client, DemoLLMClient):
+        # The offline demo client makes no network call, so its latency/cost are not real.
+        table.add_row("Avg Latency", base_lat_str, "— (offline demo)", "n/a")
+        table.add_row("Total Cost", base_cost_str, "$0.00 (offline)", "n/a")
+    else:
+        table.add_row("Avg Latency", base_lat_str, f"{summary.avg_latency_ms:.0f} ms", lat_delta_str)
+        table.add_row("Total Cost", base_cost_str, f"${summary.total_cost_usd:.4f}", "—")
     console.print(table)
     console.print(
         f"  Diff:  [green]✓ Fixed: {summary.fixed_count}[/green]   "

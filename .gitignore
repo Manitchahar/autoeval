@@ -24,3 +24,12 @@ venv/
 Thumbs.db
 .vscode/
 .idea/
+
+# Test / scratch artifacts
+.hypothesis/
+bench_raf.js
+FORMAL_INVARIANTS_REPORT.md
+
+# Launch media stays local (README screenshots in assets/screenshots/ are tracked)
+assets/*
+!assets/screenshots/
