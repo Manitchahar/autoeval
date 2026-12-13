@@ -34,6 +34,9 @@ dev = [
 [project.scripts]
 autoeval = "autoeval.cli:app"
 
+[project.entry-points."pytest11"]
+autoeval = "autoeval.pytest_plugin"
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/autoeval"]
 

@@ -58,12 +58,21 @@ def _request(trace: CanonicalTrace) -> dict:
 
 
 class AutoEval:
-    def __init__(self, root: str | Path = ".", *, llm_client: LLMClient | None = None):
+    def __init__(
+        self,
+        root: str | Path = ".",
+        *,
+        llm_client: LLMClient | None = None,
+        default_trials: int = 1,
+    ):
+        if not 1 <= default_trials <= 20:
+            raise ValueError("Use 1 to 20 trials.")
         self.root = Path(root).resolve()
         self.cfg = load_config(self.root)
         self.store = AutoEvalStore(root=self.root)
         self.redactor = RegexRedactor(custom_patterns=self.cfg.redaction.custom_patterns)
         self._client = llm_client
+        self.default_trials = default_trials
 
     def import_traces(self, path: str | Path) -> ImportCapabilityReport:
         return import_jsonl(self.root / path, self.store, redactor=self.redactor)
@@ -176,14 +185,15 @@ class AutoEval:
         agent: Callable[[dict], str | dict] | str | Path,
         *,
         save: str | None = None,
-        trials: int = 1,
+        trials: int | None = None,
     ) -> Measurement:
         """Measure a local callable or a JSONL file with one output per trace_id."""
+        effective_trials = self.default_trials if trials is None else trials
         if not callable(agent):
-            if trials != 1:
+            if effective_trials != 1:
                 raise ValueError("Repeated trials require a callable.")
             agent = _outputs(self.root / agent)
-        return self._measure(agent, save, trials)
+        return self._measure(agent, save, effective_trials)
 
     def _measure(self, agent, save: str | None, trials: int) -> Measurement:
         if not 1 <= trials <= 20:
@@ -196,7 +206,13 @@ class AutoEval:
                 f"Candidate trace IDs differ: {len(traces.keys() - agent.keys())} missing, "
                 f"{len(agent.keys() - traces.keys())} unexpected."
             )
-        semantic = any(c.type == "llm_judge" for c in checks.checks)
+        checks_by_id = {c.id: c for c in checks.checks}
+        used_ids = {
+            cid
+            for case in reg.cases
+            for cid in (case.applicable_check_ids or [c.id for c in checks.checks])
+        }
+        semantic = any(c.type == "llm_judge" and c.id in used_ids for c in checks.checks)
         client = self._judge() if semantic else None
         identity = {
             "files": suite_lock.suite_hashes(self.root),
@@ -217,7 +233,12 @@ class AutoEval:
         details = {}
         for case in reg.cases:
             source = traces[case.trace_id]
-            results = {c.id: [] for c in checks.checks}
+            case_checks = (
+                [checks_by_id[cid] for cid in case.applicable_check_ids]
+                if case.applicable_check_ids
+                else checks.checks
+            )
+            results = {c.id: [] for c in case_checks}
             missing_metrics = set()
             for _ in range(trials):
                 trace = source
@@ -245,7 +266,7 @@ class AutoEval:
                     )
                 ):
                     missing_metrics.add("max_tokens")
-                for v in evaluate_trace(trace, checks.checks, client):
+                for v in evaluate_trace(trace, case_checks, client):
                     results[v.check_id].append(v)
                     if (
                         v.check_id == "reference_match"
@@ -253,7 +274,7 @@ class AutoEval:
                         and case.case_id not in details
                     ):
                         details[case.case_id] = self._reference_evidence(source, trace)
-            for check in checks.checks:
+            for check in case_checks:
                 votes = results[check.id]
                 flaky = len({v.passed for v in votes}) > 1
                 example = next((v for v in votes if not v.passed), votes[0])
@@ -270,6 +291,7 @@ class AutoEval:
                         check_id=check.id,
                         passed=None if flaky or missing else example.passed,
                         flaky=flaky,
+                        trial_passes=[bool(v.passed) for v in votes],
                         reason="Missing measurement or tool evidence" if missing else reason,
                         step_index=example.step_index,
                     )

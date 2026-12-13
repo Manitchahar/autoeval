@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+
+from autoeval.calibration.stats import cluster_bootstrap_delta_ci, exact_mcnemar_p_value
 
 
 class Observation(BaseModel):
@@ -19,10 +21,34 @@ class Observation(BaseModel):
     reason: str
     step_index: int | None = None
     flaky: bool = False
+    trial_passes: list[bool] = Field(default_factory=list)
 
     @property
     def key(self) -> tuple[str, str, str]:
         return self.case_id, self.trace_id, self.check_id
+
+
+def _group_by_case(observations: list[Observation]) -> dict[str, list[Observation]]:
+    by_case: dict[str, list[Observation]] = {}
+    for obs in observations:
+        by_case.setdefault(obs.case_id, []).append(obs)
+    return by_case
+
+
+def _obs_pass_at_k(obs: Observation) -> bool:
+    if obs.passed is None and not obs.flaky:
+        return False
+    if obs.trial_passes:
+        return any(obs.trial_passes)
+    return obs.passed is True
+
+
+def _obs_pass_pow_k(obs: Observation) -> bool:
+    if obs.passed is None and not obs.flaky:
+        return False
+    if obs.trial_passes:
+        return all(obs.trial_passes)
+    return obs.passed is True
 
 
 class Change(Observation):
@@ -34,6 +60,7 @@ class Comparison(BaseModel):
     comparisons: int
     changes: list[Change]
     unverified_checks: list[str] = Field(default_factory=list)
+    stats: dict[str, Any] = Field(default_factory=dict)
 
     def summary(self, limit: int = 5) -> dict:
         counts = {
@@ -59,6 +86,12 @@ class Comparison(BaseModel):
             "omitted": max(0, len(self.changes) - limit),
         }
 
+    def compact(self, limit: int = 5) -> dict[str, Any]:
+        """Bounded comparison summary exposing paired statistical metrics."""
+        data = self.summary(limit=limit)
+        data["stats"] = dict(self.stats)
+        return data
+
     def assert_no_regressions(self) -> None:
         result = self.summary()
         if result["status"] in ("regression", "inconclusive"):
@@ -71,6 +104,37 @@ class Measurement(BaseModel):
     evidence: dict[str, dict] = Field(default_factory=dict)
     unverified_checks: list[str] = Field(default_factory=list)
     trials: int = 1
+
+    @property
+    def pass_at_k(self) -> float:
+        """Fraction of cases where every check passed in at least one trial."""
+        if not self.observations:
+            return 0.0
+        by_case = _group_by_case(self.observations)
+        passed = sum(
+            1 for obs_list in by_case.values() if all(_obs_pass_at_k(o) for o in obs_list)
+        )
+        return passed / len(by_case)
+
+    @property
+    def pass_pow_k(self) -> float:
+        """Fraction of cases where every check passed across all trials (tau-bench pass^k)."""
+        if not self.observations:
+            return 0.0
+        by_case = _group_by_case(self.observations)
+        passed = sum(
+            1 for obs_list in by_case.values() if all(_obs_pass_pow_k(o) for o in obs_list)
+        )
+        return passed / len(by_case)
+
+    @property
+    def flaky_rate(self) -> float:
+        """Fraction of cases with at least one flaky observation."""
+        if not self.observations:
+            return 0.0
+        by_case = _group_by_case(self.observations)
+        flaky = sum(1 for obs_list in by_case.values() if any(o.flaky for o in obs_list))
+        return flaky / len(by_case)
 
     def summary(self, limit: int = 5) -> dict:
         failures = [o for o in self.observations if o.passed is not True]
@@ -113,11 +177,46 @@ class Measurement(BaseModel):
                 status = "broke" if before.passed else "still_failing"
             changes.append(Change(**after.model_dump(), status=status))
         changes.sort(key=lambda c: order.index(c.status))
+
+        left_by_case = _group_by_case(self.observations)
+        right_by_case = _group_by_case(candidate.observations)
+        case_fixed = 0
+        case_broke = 0
+        case_deltas: list[float] = []
+        for case_id in sorted(left_by_case):
+            base_obs = left_by_case[case_id]
+            cand_obs = right_by_case[case_id]
+            base_ok = all(_obs_pass_pow_k(o) for o in base_obs)
+            cand_ok = all(_obs_pass_pow_k(o) for o in cand_obs)
+            case_deltas.append(float(cand_ok) - float(base_ok))
+            base_inconclusive = any(o.passed is None and not o.flaky for o in base_obs)
+            cand_inconclusive = any(o.passed is None and not o.flaky for o in cand_obs)
+            if not base_inconclusive and not cand_inconclusive:
+                if not base_ok and cand_ok:
+                    case_fixed += 1
+                elif base_ok and not cand_ok:
+                    case_broke += 1
+
+        case_delta, cluster_ci_low, cluster_ci_high = cluster_bootstrap_delta_ci(case_deltas)
+        stats = {
+            "mcnemar_p_value": exact_mcnemar_p_value(case_fixed, case_broke),
+            "case_delta": case_delta,
+            "cluster_ci_low": cluster_ci_low,
+            "cluster_ci_high": cluster_ci_high,
+            "baseline_pass_pow_k": self.pass_pow_k,
+            "candidate_pass_pow_k": candidate.pass_pow_k,
+            "baseline_pass_at_k": self.pass_at_k,
+            "candidate_pass_at_k": candidate.pass_at_k,
+            "baseline_flaky_rate": self.flaky_rate,
+            "candidate_flaky_rate": candidate.flaky_rate,
+        }
+
         return Comparison(
             cases=len({k[0] for k in left}),
             comparisons=len(left),
             changes=changes,
             unverified_checks=sorted(set(self.unverified_checks + candidate.unverified_checks)),
+            stats=stats,
         )
 
     def save(self, root: Path, name: str) -> None:

@@ -37,10 +37,53 @@ def evaluate_trace(
     return verdicts
 
 
+def _calibration_counts(check: CheckSpec) -> tuple[int, int]:
+    cal = check.calibration
+    if cal.held_out_n_fail == 0 and cal.held_out_n_pass == 0 and cal.held_out_n > 0:
+        cal_fail = cal.held_out_n // 2
+        cal_pass = cal.held_out_n - cal_fail
+        return cal_fail, cal_pass
+    return cal.held_out_n_fail, cal.held_out_n_pass
+
+
+def compute_per_check_calibrated_rates(
+    all_verdicts: list[CheckVerdict],
+    checks: list[CheckSpec],
+) -> dict[str, PassRateEstimate]:
+    """Compute per-check pass rate estimates, applying Rogan-Gladen for calibrated judges."""
+    rates: dict[str, PassRateEstimate] = {}
+    for check in checks:
+        verdicts = [v for v in all_verdicts if v.check_id == check.id]
+        n = len(verdicts)
+        raw_passes = sum(1 for v in verdicts if v.passed)
+        cal = check.calibration
+        if (
+            check.type == "llm_judge"
+            and cal.held_out_tpr is not None
+            and cal.held_out_tnr is not None
+        ):
+            cal_fail, cal_pass = _calibration_counts(check)
+            rates[check.id] = estimate_pass_rate(
+                raw_passes,
+                n,
+                tpr=cal.held_out_tpr,
+                tnr=cal.held_out_tnr,
+                cal_n_fail=cal_fail,
+                cal_n_pass=cal_pass,
+            )
+        else:
+            est = estimate_pass_rate(raw_passes, n)
+            if check.type != "llm_judge":
+                est.warning = None
+            rates[check.id] = est
+    return rates
+
+
 def _compute_prod_pass_rate(
     raw_pass_count: int,
     n_evaluated: int,
     checks: list[CheckSpec],
+    all_verdicts: list[CheckVerdict] | None = None,
 ) -> PassRateEstimate:
     if n_evaluated == 0:
         return PassRateEstimate(
@@ -63,12 +106,7 @@ def _compute_prod_pass_rate(
     # Rogan-Gladen correction applies directly to a single calibrated LLM judge.
     if len(checks) == 1 and len(calibrated_judges) == 1:
         cal = calibrated_judges[0].calibration
-        if cal.held_out_n_fail == 0 and cal.held_out_n_pass == 0 and cal.held_out_n > 0:
-            cal_fail = cal.held_out_n // 2
-            cal_pass = cal.held_out_n - cal_fail
-        else:
-            cal_fail = cal.held_out_n_fail
-            cal_pass = cal.held_out_n_pass
+        cal_fail, cal_pass = _calibration_counts(calibrated_judges[0])
         return estimate_pass_rate(
             raw_pass_count,
             n_evaluated,
@@ -82,8 +120,33 @@ def _compute_prod_pass_rate(
     est = estimate_pass_rate(raw_pass_count, n_evaluated)
     if not judge_checks:
         est.warning = None
-    elif len(calibrated_judges) == len(judge_checks):
-        est.warning = "Composite multi-check pass rate shown with Wilson 95% CI (calibrate individual judges for per-check Rogan-Gladen)."
+    elif calibrated_judges:
+        cal_parts: list[str] = []
+        if all_verdicts is not None:
+            per_check = compute_per_check_calibrated_rates(all_verdicts, checks)
+            cal_parts = [
+                f"{cid}={r.corrected_pass_rate * 100:.1f}% [{r.ci_low * 100:.1f}%, {r.ci_high * 100:.1f}%]"
+                for cid, r in per_check.items()
+                if r.is_bias_corrected
+            ]
+        if cal_parts:
+            uncal_note = (
+                " (uncalibrated judges remain)"
+                if len(calibrated_judges) < len(judge_checks)
+                else ""
+            )
+            est.warning = (
+                "Composite multi-check pass rate shown with Wilson 95% CI; "
+                f"per-check Rogan-Gladen: {', '.join(cal_parts)}{uncal_note}."
+            )
+        elif len(calibrated_judges) == len(judge_checks):
+            est.warning = "Composite multi-check pass rate shown with Wilson 95% CI (calibrate individual judges for per-check Rogan-Gladen)."
+        else:
+            est.warning = (
+                "Composite multi-check pass rate shown with Wilson 95% CI "
+                f"({len(calibrated_judges)}/{len(judge_checks)} judges calibrated; "
+                "calibrate remaining judges for per-check Rogan-Gladen)."
+            )
     return est
 
 
@@ -136,25 +199,35 @@ def run_evals(
         prod_sample = []
 
     prod_passed_count = 0
+    prod_verdicts: list[CheckVerdict] = []
     all_verdicts: list[CheckVerdict] = []
-    # A trace can land in both pools; judge it once and count its verdicts once so
-    # per-check rates and write-back never double-count the overlap.
-    verdict_cache: dict[str, list[CheckVerdict]] = {}
+    # A trace can land in both pools; judge each (trace_id, check_id) once and count its
+    # verdicts once so per-check rates and write-back never double-count the overlap.
+    checks_by_id = {c.id: c for c in checks}
+    verdict_cache: dict[str, dict[str, CheckVerdict]] = {}
 
-    def _verdicts_for(trace: CanonicalTrace) -> list[CheckVerdict]:
-        cached = verdict_cache.get(trace.trace_id)
-        if cached is None:
-            cached = evaluate_trace(trace, checks, llm_client)
-            verdict_cache[trace.trace_id] = cached
-            all_verdicts.extend(cached)
-        return cached
+    def _verdicts_for(
+        trace: CanonicalTrace, check_ids: list[str] | None = None
+    ) -> list[CheckVerdict]:
+        selected = [checks_by_id[cid] for cid in check_ids] if check_ids else checks
+        cached = verdict_cache.setdefault(trace.trace_id, {})
+        missing_checks = [c for c in selected if c.id not in cached]
+        if missing_checks:
+            new_verdicts = evaluate_trace(trace, missing_checks, llm_client)
+            for v in new_verdicts:
+                cached[v.check_id] = v
+            all_verdicts.extend(new_verdicts)
+        return [cached[c.id] for c in selected if c.id in cached]
 
     for tr in prod_sample:
         tr_verdicts = _verdicts_for(tr)
+        prod_verdicts.extend(tr_verdicts)
         if all(v.passed for v in tr_verdicts):
             prod_passed_count += 1
 
-    prod_pass_rate = _compute_prod_pass_rate(prod_passed_count, len(prod_sample), checks)
+    prod_pass_rate = _compute_prod_pass_rate(
+        prod_passed_count, len(prod_sample), checks, all_verdicts=prod_verdicts
+    )
 
     # Pool 2: Regression Set (strictly separate from Pool 1!)
     reg_n = 0
@@ -163,7 +236,8 @@ def run_evals(
         for case in regression_set.cases:
             tr = traces_by_id[case.trace_id]
             reg_n += 1
-            tr_verdicts = _verdicts_for(tr)
+            applicable = case.applicable_check_ids or None
+            tr_verdicts = _verdicts_for(tr, applicable)
             if all(v.passed for v in tr_verdicts):
                 reg_passed += 1
 

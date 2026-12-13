@@ -498,6 +498,11 @@ def replay(
     model: str | None = typer.Option(None, "--model", help="Candidate model override"),
     trace: str | None = typer.Option(None, "--trace", help="Replay only a single trace_id"),
     k: int = typer.Option(3, "--k", min=1, max=20, help="Number of trials per case"),
+    allow_unlocked: bool = typer.Option(
+        False,
+        "--allow-unlocked",
+        help="Allow replay even when suite.lock verification fails",
+    ),
     demo: bool = typer.Option(False, "--demo", help="Use DemoLLMClient"),
     root: Path | None = typer.Option(None, "--root", help="Workspace directory"),
     as_json: Annotated[bool, typer.Option("--json")] = False,
@@ -508,6 +513,18 @@ def replay(
         raise typer.Exit(code=1)
 
     base = _resolve_root(root)
+    if not allow_unlocked and (base / suite_lock.LOCK_NAME).exists():
+        problems = suite_lock.verify_lock(base)
+        if problems:
+            if as_json:
+                emit({"status": "error", "problems": problems})
+            else:
+                for problem in problems:
+                    console.print(f"  [red]✗ {problem}[/red]")
+                console.print(
+                    "[red]Suite lock verification failed. Pass --allow-unlocked to override.[/red]"
+                )
+            raise typer.Exit(code=1)
     cfg = load_config(base)
     store = AutoEvalStore(root=base)
     checks_file = load_checks(base / "checks.yaml")

@@ -25,6 +25,9 @@ h2{font-size:18px;margin:30px 0 12px}p{color:var(--muted);margin:6px 0 18px}
 .bar span{height:100%;display:block;background:var(--accent)}
 .metrics{display:flex;gap:14px 30px;flex-wrap:wrap;border-block:1px solid var(--line);margin:25px 0;padding:16px 0}
 .metrics b{font-size:26px;display:block;font-variant-numeric:tabular-nums}
+.stats-strip{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;
+background:var(--tint);border:1px solid var(--line);border-radius:6px;padding:12px 16px;margin:18px 0}
+.stats-strip small{display:block;font-size:12px}.stats-strip b{font-size:15px;font-variant-numeric:tabular-nums}
 small,footer{color:var(--muted)}.broke,.regression{color:var(--bad)}.fixed,.passed{color:var(--good)}
 code{font:13px/1.5 ui-monospace,Consolas,monospace}details{border-top:1px solid var(--line)}
 summary{cursor:pointer;padding:14px 0;display:grid;grid-template-columns:105px 1fr minmax(90px,30%);gap:12px;align-items:center}
@@ -80,6 +83,29 @@ def render_comparison(
             f"<p><code>{escape(change.trace_id)}</code><br><strong>{escape(baseline)}</strong> · {escape(prev.reason)}<br>"
             f"<strong>{escape(candidate)}</strong> · {escape(change.reason)}</p></details>"
         )
+    stats = report.stats or {
+        "baseline_pass_pow_k": before.pass_pow_k,
+        "candidate_pass_pow_k": after.pass_pow_k,
+        "baseline_pass_at_k": before.pass_at_k,
+        "candidate_pass_at_k": after.pass_at_k,
+        "mcnemar_p_value": 1.0,
+        "case_delta": after.pass_pow_k - before.pass_pow_k,
+        "cluster_ci_low": after.pass_pow_k - before.pass_pow_k,
+        "cluster_ci_high": after.pass_pow_k - before.pass_pow_k,
+    }
+    p_val = float(stats["mcnemar_p_value"])
+    p_str = "< 0.0001" if p_val < 1e-4 else f"{p_val:.4f}"
+    stats_strip = (
+        '<div class="stats-strip">'
+        f'<div><small>pass^k (baseline → candidate)</small>'
+        f'<b>{stats["baseline_pass_pow_k"]:.1%} → {stats["candidate_pass_pow_k"]:.1%}</b></div>'
+        f'<div><small>pass@k (baseline → candidate)</small>'
+        f'<b>{stats["baseline_pass_at_k"]:.1%} → {stats["candidate_pass_at_k"]:.1%}</b></div>'
+        f'<div><small>McNemar p-value</small><b>{escape(p_str)}</b></div>'
+        f'<div><small>95% Clustered CI (Δ pass^k)</small>'
+        f'<b>{stats["case_delta"]:+.1%} [{stats["cluster_ci_low"]:+.1%}, {stats["cluster_ci_high"]:+.1%}]</b></div>'
+        "</div>"
+    )
     warnings = ""
     if report.unverified_checks:
         warnings = "<p>Unverified checks · " + escape(", ".join(report.unverified_checks)) + "</p>"
@@ -89,7 +115,7 @@ def render_comparison(
 <header><strong>AutoEval</strong><span>Regression report</span></header>
 <h1 class="{status}">{headings[status]}</h1>
 <p>{report.cases} cases · {report.comparisons} paired check results · {after.trials} candidate trial(s)</p>
-{"".join(bars)}<div class="metrics">{metrics}</div>{warnings}
+{"".join(bars)}<div class="metrics">{metrics}</div>{stats_strip}{warnings}
 <h2>Check details</h2>{"".join(rows) or "<p>No changes or outstanding failures.</p>"}
 <footer><span>Suite fingerprint</span><code>{escape(before.suite[:16])}</code></footer></html>"""
     path.parent.mkdir(parents=True, exist_ok=True)
