@@ -8,6 +8,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Protocol
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -67,6 +68,8 @@ class OpenAICompatLLMClient:
         temperature: float = 0.0,
         response_json: bool = False,
     ) -> LLMResponse:
+        if not self.api_key and urlsplit(self.cfg.base_url).hostname not in ("localhost", "127.0.0.1", "::1"):
+            raise ValueError(f"Set {self.cfg.api_key_env} to use a remote LLM. No demo judge was substituted.")
         target_model = model or self.cfg.model
         payload: dict[str, Any] = {
             "model": target_model,
@@ -599,6 +602,4 @@ def build_llm_client(cfg: APIConfig, *, demo: bool = False) -> LLMClient:
     if demo:
         return DemoLLMClient()
     api_key = os.environ.get(cfg.api_key_env, "")
-    if not api_key and "localhost" not in cfg.base_url and "127.0.0.1" not in cfg.base_url:
-        return DemoLLMClient()
     return OpenAICompatLLMClient(cfg, api_key=api_key)

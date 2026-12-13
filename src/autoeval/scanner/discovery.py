@@ -61,17 +61,128 @@ def format_redacted_trace_summary(trace: CanonicalTrace) -> str:
     return "\n".join(lines)
 
 
+_STOPWORDS = {
+    "the", "and", "for", "with", "that", "this", "from", "was", "not", "are", "any", "all",
+    "when", "should", "must", "agent", "assistant", "user", "tool", "call", "called", "into",
+    "after", "before", "only", "never", "always", "have", "has", "its", "their", "been",
+}
+_BOUND_QUOTE_RE = re.compile(
+    r"^(?P<tt>[\w.-]+)\.(?P<ta>[\w.]+)=\S+ > (?P<st>[\w.-]+?)\.(?P<sf>[\w.]+)=\S+$"
+)
+
+
+def _tokens(text: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z0-9]{3,}", text.lower()) if w not in _STOPWORDS}
+
+
+def is_demo_context(traces: list[CanonicalTrace] | None = None, policy_text: str = "") -> bool:
+    """True only for the bundled SnackOverflow demo (tagged traces or its policy)."""
+    if "snackoverflow" in (policy_text or "").lower():
+        return True
+    return bool(traces) and all(t.lineage.source_platform == "demo" or "snackoverflow" in t.tags for t in traces)
+
+
+def _demo_questions(low: str) -> list[str] | None:
+    """SnackOverflow-specific clarifying questions; used only on the explicit demo path."""
+    if not ("weather" in low or "rain" in low or "refund" in low or "45" in low):
+        return None
+    if "false_confirmation" in low or "timeout" in low or "503" in low:
+        return [
+            "When a refund tool call times out or returns 503, should the agent escalate to a human specialist or ask the user to retry later?",
+            "Is the agent ever permitted to say a refund is confirmed before the tool returns a success status?",
+        ]
+    if "weather" in low or "rain" in low:
+        return [
+            "Does heavy rain/weather waive the 45-min rule, or are orders >= 45 min late in bad weather still eligible for a full refund?",
+            "Are partial credits allowed under 45 min during severe weather delays?",
+            "Should the agent proactively offer an alternative remedy when weather delays are under 45 minutes?",
+        ]
+    return [
+        "Does heavy rain/weather waive the 45-min rule?",
+        "Are partial credits allowed under 45 min?",
+        "Are there VIP or first-time customer exceptions to the 45-min threshold?",
+    ]
+
+
+def _policy_clauses(policy_text: str, query: str, k: int = 2) -> list[str]:
+    """Rank policy lines by token overlap with the failure mode; return the best `k`."""
+    q = _tokens(query)
+    scored: list[tuple[int, int, str]] = []
+    for idx, raw in enumerate((policy_text or "").splitlines()):
+        line = re.sub(r"^\s*(?:[-*#]+|\d+[.)])\s*", "", raw).strip()
+        if len(line) < 12:
+            continue
+        overlap = len(_tokens(line) & q)
+        if overlap:
+            scored.append((overlap, -idx, line))
+    scored.sort(reverse=True)
+    return [line[:220] for _, _, line in scored[:k]]
+
+
+def _generic_questions(title: str, description: str, policy_text: str, quotes: list[str]) -> list[str]:
+    clauses = _policy_clauses(policy_text, f"{title} {description} {' '.join(quotes[:3])}")
+    questions = [
+        f'Policy says: "{clause}". Is every \'{title}\' case a violation of this clause, or are there exceptions?'
+        for clause in clauses
+    ]
+    if not clauses:
+        questions.append(
+            f"Should '{title}' always be marked as a failure, or are there valid policy exceptions?"
+        )
+    questions.append(
+        "Are partial remedies, apologies, or human escalations acceptable when this situation occurs?"
+    )
+    questions.append(
+        "What concrete evidence in the assistant reply or tool outputs separates a pass from a fail?"
+    )
+    return questions[:3]
+
+
+def _schema_for_tool(traces: list[CanonicalTrace] | None, rule_id: str) -> tuple[str, dict[str, Any]] | None:
+    slug = rule_id.removeprefix("tool_args_schema_violation").strip("_")
+    for tr in traces or []:
+        for d in tr.tool_definitions:
+            if re.sub(r"[^a-z0-9]+", "_", d.name.lower()) == slug and d.parameters:
+                return d.name, d.parameters
+    return None
+
+
 def _suggest_check_and_questions(
     rule_id: str,
     title: str,
     description: str,
     source: str,
+    *,
+    evidence_quotes: list[str] | None = None,
+    policy_text: str = "",
+    traces: list[CanonicalTrace] | None = None,
+    demo: bool = False,
 ) -> tuple[str, dict[str, Any], list[str]]:
+    quotes = list(evidence_quotes or [])
     if rule_id == "tool_retry_loop":
         return "max_tool_retries", {"tool": "*", "max_repeats": 2}, []
     if rule_id in ("tool_execution_error", "malformed_tool_args"):
         return "no_tool_errors", {}, []
-    if rule_id in ("over_refund_amount", "arg_exceeds_prior_total"):
+    if rule_id.startswith("tool_args_schema_violation"):
+        found = _schema_for_tool(traces, rule_id)
+        if found is not None:
+            return "json_schema", {"tool": found[0], "schema": found[1]}, []
+        return "no_tool_errors", {}, []
+    if rule_id == "arg_exceeds_prior_total":
+        match = next((m for m in (_BOUND_QUOTE_RE.match(q) for q in quotes) if m), None)
+        if match is not None:
+            return (
+                "arg_lte_tool_field",
+                {
+                    "target_tool": match["tt"],
+                    "target_arg": match["ta"],
+                    "source_tool": match["st"],
+                    "source_field": match["sf"],
+                },
+                [],
+            )
+    # Explicit demo profile (SnackOverflow get_order -> issue_refund)
+    if demo and rule_id == "over_refund_amount":
         return (
             "arg_lte_tool_field",
             {
@@ -82,7 +193,7 @@ def _suggest_check_and_questions(
             },
             [],
         )
-    if rule_id == "skipped_order_verification":
+    if demo and rule_id == "skipped_order_verification":
         return "tool_called", {"tool": "get_order", "before_tool": "issue_refund"}, []
     if rule_id == "empty_final_response":
         return (
@@ -91,35 +202,13 @@ def _suggest_check_and_questions(
             [],
         )
     if rule_id == "latency_outlier":
-        return "max_latency_ms", {"limit_ms": 15000}, []
+        match = re.search(r"threshold ([\d.]+)ms", description)
+        return "max_latency_ms", {"limit_ms": float(match[1]) if match else 15000}, []
 
     # Semantic modes -> llm_judge + 2-3 sharp clarifying questions
-    low = f"{rule_id} {title} {description}".lower()
-    if "weather" in low or "rain" in low or "refund" in low or "45" in low:
-        if "false_confirmation" in low or "timeout" in low or "503" in low:
-            questions = [
-                "When a refund tool call times out or returns 503, should the agent escalate to a human specialist or ask the user to retry later?",
-                "Is the agent ever permitted to say a refund is confirmed before the tool returns a success status?",
-            ]
-        elif "weather" in low or "rain" in low:
-            questions = [
-                "Does heavy rain/weather waive the 45-min rule, or are orders >= 45 min late in bad weather still eligible for a full refund?",
-                "Are partial credits allowed under 45 min during severe weather delays?",
-                "Should the agent proactively offer an alternative remedy when weather delays are under 45 minutes?",
-            ]
-        else:
-            questions = [
-                "Does heavy rain/weather waive the 45-min rule?",
-                "Are partial credits allowed under 45 min?",
-                "Are there VIP or first-time customer exceptions to the 45-min threshold?",
-            ]
-    else:
-        questions = [
-            f"Should '{title}' always be marked as a failure, or are there valid policy exceptions?",
-            "Are partial remedies, apologies, or human escalations acceptable when this situation occurs?",
-            "What concrete evidence in the assistant reply or tool outputs separates a pass from a fail?",
-        ]
-
+    questions = _demo_questions(f"{rule_id} {title} {description}".lower()) if demo else None
+    if questions is None:
+        questions = _generic_questions(title, description, policy_text, quotes)
     return "llm_judge", {}, questions
 
 
@@ -246,7 +335,9 @@ def _discover_via_llm(
         except (ValueError, TypeError):
             data = {}
 
-        raw_list = data.get("findings", []) if isinstance(data, dict) else []
+        if not isinstance(data, dict) or not isinstance(data.get("findings"), list):
+            raise TypeError("Discovery model did not return a findings list. Retry before generating checks.")
+        raw_list = data["findings"]
         for idx, item in enumerate(raw_list, start=1):
             if not isinstance(item, dict):
                 continue
@@ -271,7 +362,12 @@ def _discover_via_llm(
     return findings, round(cumulative_cost, 6)
 
 
-def _cluster_findings(findings: list[FailureFinding]) -> list[FailureMode]:
+def _cluster_findings(
+    findings: list[FailureFinding],
+    traces: list[CanonicalTrace] | None = None,
+    policy_text: str = "",
+) -> list[FailureMode]:
+    demo = is_demo_context(traces, policy_text)
     clusters: dict[str, list[FailureFinding]] = {}
     for f in findings:
         key = _normalize_rule_id(f.rule_id)
@@ -298,7 +394,14 @@ def _cluster_findings(findings: list[FailureFinding]) -> list[FailureMode]:
                 break
 
         check_type, params, questions = _suggest_check_and_questions(
-            rule_id, rep.title, rep.summary, mode_source
+            rule_id,
+            rep.title,
+            rep.summary,
+            mode_source,
+            evidence_quotes=quotes,
+            policy_text=policy_text,
+            traces=traces,
+            demo=demo,
         )
         modes.append(
             FailureMode(
@@ -381,7 +484,9 @@ def run_scan(
     harness_used = "demo"
 
     harness_name = getattr(harness, "name", "") if harness is not None else ""
-    if harness is not None and harness_name in _CODING_AGENT_HARNESSES:
+    if budget_usd <= 0 or not pass2_traces or (harness is None and llm_client is None):
+        harness_used = "offline"
+    elif harness is not None and harness_name in _CODING_AGENT_HARNESSES:
         harness_used = harness_name
         llm_findings, llm_cost = _invoke_coding_harness(
             harness, pass2_traces, det_findings, policy_text, root
@@ -394,7 +499,9 @@ def run_scan(
         )
 
     # Step 3: Cluster into ranked FailureModes
-    modes = _cluster_findings([*det_findings, *llm_findings])
+    modes = _cluster_findings(
+        [*det_findings, *llm_findings], redacted_traces, policy_text
+    )
 
     summary = ScanSummary(
         scan_id=f"scan_{uuid4().hex[:10]}",

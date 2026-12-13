@@ -97,13 +97,13 @@ def evaluate_llm_judge(
     except (ValueError, TypeError):
         parsed = {}
 
-    raw_passed = parsed.get("passed", False)
+    raw_passed = parsed.get("passed")
     if isinstance(raw_passed, bool):
         passed = raw_passed
-    elif isinstance(raw_passed, str):
+    elif isinstance(raw_passed, str) and raw_passed.strip().lower() in ("true", "false"):
         passed = raw_passed.strip().lower() == "true"
     else:
-        passed = False
+        raise ValueError("Judge returned no valid boolean verdict. Retry before scoring.")
     reason = str(parsed.get("reason") or resp.content[:200] or "Judge returned no reason.")
     step_index = parsed.get("step_index")
     if isinstance(step_index, bool) or not isinstance(step_index, int):

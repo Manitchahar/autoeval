@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "autoeval"
-version = "0.1.0"
+version = "0.2.0"
 description = "Local-first, observability-agnostic auto-eval engine: trace scan, policy-backed regression sets, blind calibration, and next-step replay."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -40,6 +40,7 @@ packages = ["src/autoeval"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 
 [tool.ruff]
 line-length = 100

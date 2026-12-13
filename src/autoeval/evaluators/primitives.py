@@ -426,6 +426,24 @@ def _eval_arg_lte_tool_field(check: CheckSpec, trace: CanonicalTrace, t0: float)
     )
 
 
+def reference_answers(trace: CanonicalTrace) -> set[str]:
+    """Opt-in closed-answer tasks only. Never infer a reference from the recorded response."""
+    values = trace.metadata.get("expected_answers")
+    if not isinstance(values, list) or not values or not all(isinstance(v, str) and v.strip() for v in values):
+        raise ValueError("metadata.expected_answers must be a nonempty list of nonblank strings on every trace.")
+    return {" ".join(v.split()).casefold() for v in values}
+
+
+def _eval_reference(check: CheckSpec, trace: CanonicalTrace, t0: float) -> CheckVerdict:
+    answers = reference_answers(trace)
+    final = trace.messages[-1] if trace.messages else None
+    passed = bool(final and final.role == "assistant" and not final.tool_calls
+                  and " ".join(final.content.split()).casefold() in answers)
+    return _verdict(check, trace, passed=passed, reason="Matched reference." if passed else
+                    "Answer differs from every accepted reference.",
+                    step_index=final.step_index if final else None, t0=t0)
+
+
 def _eval_regex(check: CheckSpec, trace: CanonicalTrace, t0: float) -> CheckVerdict:
     params = check.params
     pattern = str(params.get("pattern", ""))
@@ -730,6 +748,7 @@ def _eval_custom_python(check: CheckSpec, trace: CanonicalTrace, t0: float) -> C
 
 
 _DISPATCH = {
+    "reference_match": _eval_reference,
     "tool_called": _eval_tool_called,
     "tool_not_called_after": _eval_tool_not_called_after,
     "arg_matches": _eval_arg_matches,

@@ -206,6 +206,7 @@ def test_generate_guide_uses_detected_language_and_workspace(tmp_path: Path) -> 
 @pytest.mark.asyncio
 async def test_mcp_stdio_lists_tools_and_reads_the_local_store(tmp_path: Path) -> None:
     trace = _trace("mcp", "approved")
+    trace.lineage.source_platform = "demo"  # Explicit offline replay fixture.
     store = AutoEvalStore(root=tmp_path)
     store.upsert_traces([trace])
     save_checks(_CHECKS, tmp_path / "checks.yaml")
@@ -220,6 +221,8 @@ async def test_mcp_stdio_lists_tools_and_reads_the_local_store(tmp_path: Path) -
         tools = await session.list_tools()
         assert {tool.name for tool in tools.tools} == {
             "list_failures", "scan_traces", "run_evals", "replay_step",
+            "import_traces", "discover", "validate_suite", "baseline",
+            "candidate_inputs", "evaluate_candidate", "compare", "explain_case",
         }
         for tool, arguments in [
             ("scan_traces", {"budget_usd": 0}), ("list_failures", {}),

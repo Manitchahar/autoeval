@@ -209,6 +209,7 @@ class CheckSpec(BaseModel):
         "arg_matches",
         "arg_lte_tool_field",
         "regex",
+        "reference_match",
         "json_schema",
         "max_tool_retries",
         "max_latency_ms",

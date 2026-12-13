@@ -1,3 +1,6 @@
 """autoeval — Local-first, observability-agnostic auto-eval engine."""
 
-__version__ = "0.1.0"
+from autoeval.sdk import AutoEval
+
+__all__ = ["AutoEval"]
+__version__ = "0.2.0"
