@@ -142,7 +142,9 @@ def _score(
     if isinstance(result, bool):
         return result, 0.0
     verdicts = list(result)
-    return all(verdict.passed for verdict in verdicts), sum(v.cost_usd for v in verdicts)
+    return all(
+        verdict.passed and not getattr(verdict, "abstained", False) for verdict in verdicts
+    ), sum(v.cost_usd for v in verdicts)
 
 
 def run_step_replay(

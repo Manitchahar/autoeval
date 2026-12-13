@@ -37,6 +37,11 @@ def evaluate_trace(
     return verdicts
 
 
+def _counts_as_pass(verdict: CheckVerdict) -> bool:
+    """An abstained verdict is never evidence of a pass."""
+    return bool(verdict.passed) and not verdict.abstained
+
+
 def _calibration_counts(check: CheckSpec) -> tuple[int, int]:
     cal = check.calibration
     if cal.held_out_n_fail == 0 and cal.held_out_n_pass == 0 and cal.held_out_n > 0:
@@ -55,7 +60,7 @@ def compute_per_check_calibrated_rates(
     for check in checks:
         verdicts = [v for v in all_verdicts if v.check_id == check.id]
         n = len(verdicts)
-        raw_passes = sum(1 for v in verdicts if v.passed)
+        raw_passes = sum(1 for v in verdicts if _counts_as_pass(v))
         cal = check.calibration
         if (
             check.type == "llm_judge"
@@ -169,6 +174,8 @@ def validate_suite(checks: ChecksFile, regression: RegressionSet | None,
     for case in cases:
         if set(case.applicable_check_ids) - ids:
             raise ValueError(f"Unknown check reference in case {case.case_id}. Regenerate the suite.")
+        if len(set(case.applicable_check_ids)) != len(case.applicable_check_ids):
+            raise ValueError(f"Duplicate check reference in case {case.case_id}. Regenerate the suite.")
 
 
 def run_evals(
@@ -222,7 +229,7 @@ def run_evals(
     for tr in prod_sample:
         tr_verdicts = _verdicts_for(tr)
         prod_verdicts.extend(tr_verdicts)
-        if all(v.passed for v in tr_verdicts):
+        if all(_counts_as_pass(v) for v in tr_verdicts):
             prod_passed_count += 1
 
     prod_pass_rate = _compute_prod_pass_rate(
@@ -238,7 +245,7 @@ def run_evals(
             reg_n += 1
             applicable = case.applicable_check_ids or None
             tr_verdicts = _verdicts_for(tr, applicable)
-            if all(v.passed for v in tr_verdicts):
+            if all(_counts_as_pass(v) for v in tr_verdicts):
                 reg_passed += 1
 
     reg_pass_rate = round(reg_passed / reg_n, 4) if reg_n > 0 else 0.0

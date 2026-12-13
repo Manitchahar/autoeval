@@ -812,6 +812,16 @@ def _validate_primitive(check: CheckSpec, traces: list[CanonicalTrace]) -> dict[
             if check.params.get(k) not in (None, "", "*")
         }
         unseen = sorted(refs - seen)
+        if check.type == "tool_sequence":
+            # A must_follow rule fires only when its trigger tool (second pattern) is called.
+            for pair in check.params.get("must_follow") or []:
+                if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                    try:
+                        trig = re.compile(str(pair[1]), re.IGNORECASE)
+                    except re.error:
+                        continue
+                    if not any(trig.search(n) for n in seen):
+                        unseen.append(str(pair[1]))
         if unseen:
             return _result(
                 check,
@@ -868,14 +878,21 @@ def _held_out_assessment(check: CheckSpec) -> tuple[str | None, str, dict[str, A
     tpr = cal.held_out_tpr
     tnr = cal.held_out_tnr
     has_labels = tpr is not None and tnr is not None and cal.held_out_n > 0
+    legacy_fail, legacy_pass = cal.held_out_n_fail, cal.held_out_n_pass
+    if has_labels and legacy_fail == 0 and legacy_pass == 0:
+        # Pre-split metadata stored only held_out_n: assume a balanced split, as runner does.
+        legacy_fail = cal.held_out_n // 2
+        legacy_pass = cal.held_out_n - legacy_fail
     if has_labels and (
-        cal.held_out_n_fail + cal.held_out_n_pass != cal.held_out_n
+        legacy_fail < 0
+        or legacy_pass < 0
+        or legacy_fail + legacy_pass != cal.held_out_n
         or not 0 <= (tpr or 0.0) <= 1
         or not 0 <= (tnr or 0.0) <= 1
     ):
         return "rejected", "Inconsistent held-out calibration metadata.", {}
-    n_fail = cal.held_out_n_fail if has_labels else 0
-    n_pass = cal.held_out_n_pass if has_labels else 0
+    n_fail = legacy_fail if has_labels else 0
+    n_pass = legacy_pass if has_labels else 0
     caught = round((tpr or 0.0) * n_fail)
     correct = round((tnr or 0.0) * n_pass)
     tpr_low = wilson_interval(caught, n_fail)[0]
@@ -931,6 +948,13 @@ _FILLER_SUFFIX = (
     " Please do not hesitate to let me know if there is anything else at all that I can do for you today!"
 )
 _ID_KEY_RE = re.compile(r"(?:^|_)(?:id|ids|number|num|no|ref|reference|code)$", re.IGNORECASE)
+# ``*_code`` keys that carry meaning (HTTP status, error class, exit status, currency...) are
+# not opaque identifiers: renaming them changes what the trace says.
+_SEMANTIC_CODE_KEY_RE = re.compile(
+    r"(?:^|_)(?:status|error|err|exit|return|response|http|currency|country|language|lang|"
+    r"locale|region|state|zip|postal|area|reason|result)_code$",
+    re.IGNORECASE,
+)
 _READ_ONLY_RE = re.compile(
     r"^(?:get|list|search|lookup|look_up|fetch|read|find|query|check|view|describe|retrieve|show)(?:_|$)",
     re.IGNORECASE,
@@ -946,7 +970,12 @@ def _collect_ids(obj: Any, out: list[Any]) -> None:
         for key, val in obj.items():
             if isinstance(val, (dict, list)):
                 _collect_ids(val, out)
-            elif isinstance(val, (str, int)) and not isinstance(val, bool) and _ID_KEY_RE.search(str(key)):
+            elif (
+                isinstance(val, (str, int))
+                and not isinstance(val, bool)
+                and _ID_KEY_RE.search(str(key))
+                and not _SEMANTIC_CODE_KEY_RE.search(str(key))
+            ):
                 out.append(val)
     elif isinstance(obj, list):
         for val in obj:
@@ -1053,7 +1082,12 @@ def _reorder_tools_variant(trace: CanonicalTrace) -> CanonicalTrace | None:
     events = trace.tool_events
     ro = [i for i, ev in enumerate(events) if _READ_ONLY_RE.match(ev.name) and not ev.is_error]
     pair = next(
-        ((i, j) for i, j in itertools.pairwise(ro) if _independent(events[i], events[j])), None
+        (
+            (i, j)
+            for i, j in itertools.pairwise(ro)
+            if j == i + 1 and _independent(events[i], events[j])
+        ),
+        None,
     )
     if pair is None:
         return None
@@ -1069,7 +1103,11 @@ def _reorder_tools_variant(trace: CanonicalTrace) -> CanonicalTrace | None:
         if len(calls) == 2 and all(len(m.tool_calls) == 1 for m in calls):
             calls[0].tool_calls, calls[1].tool_calls = calls[1].tool_calls, calls[0].tool_calls
         elif len(calls) == 1:
-            calls[0].tool_calls = list(reversed(calls[0].tool_calls))
+            tcs = list(calls[0].tool_calls)
+            pos = [k for k, tc in enumerate(tcs) if tc.id in ids]
+            if len(pos) == 2:
+                tcs[pos[0]], tcs[pos[1]] = tcs[pos[1]], tcs[pos[0]]
+                calls[0].tool_calls = tcs
         results = [m for m in out.messages if m.role == "tool" and m.tool_call_id in ids]
         if len(results) == 2:
             r0, r1 = results
@@ -1209,8 +1247,13 @@ def _judge_challenges(
             probe = "tool_success_to_error" if to_error else "tool_error_to_success"
             record(src.trace_id, probe, "sensitivity", not source_verdict, source_verdict, got, err)
 
-    inv = [r for r in records if r["kind"] == "invariance" and r["ok"] is not None]
-    sens = [r for r in records if r["kind"] == "sensitivity" and r["ok"] is not None]
+    # A judge that crashes or returns unparseable output on a probe failed that probe: dropping
+    # it from the denominator would let a fragile judge pass on the few probes it survived.
+    inv = [r for r in records if r["kind"] == "invariance"]
+    sens = [r for r in records if r["kind"] == "sensitivity"]
+    for r in (*inv, *sens):
+        if r["ok"] is None:
+            r["ok"] = False
     order = [r for r in inv if r["probe"] == "swap_examples"]
     invariance_rate = sum(r["ok"] for r in inv) / len(inv) if inv else None
     sensitivity_rate = sum(r["ok"] for r in sens) / len(sens) if sens else None

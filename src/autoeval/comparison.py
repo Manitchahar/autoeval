@@ -43,6 +43,18 @@ def _obs_pass_at_k(obs: Observation) -> bool:
     return obs.passed is True
 
 
+def _case_pass_at_k(obs_list: list[Observation]) -> bool:
+    """pass@k for a case: some single trial passed every check (exists t, forall c)."""
+    if any(o.passed is None and not o.flaky for o in obs_list):
+        return False
+    lengths = {len(o.trial_passes) for o in obs_list}
+    if len(lengths) == 1 and 0 not in lengths:
+        k = lengths.pop()
+        return any(all(o.trial_passes[t] for o in obs_list) for t in range(k))
+    # Legacy observations without aligned trial data: fall back to per-check outcomes.
+    return all(_obs_pass_at_k(o) for o in obs_list)
+
+
 def _obs_pass_pow_k(obs: Observation) -> bool:
     if obs.passed is None and not obs.flaky:
         return False
@@ -111,9 +123,7 @@ class Measurement(BaseModel):
         if not self.observations:
             return 0.0
         by_case = _group_by_case(self.observations)
-        passed = sum(
-            1 for obs_list in by_case.values() if all(_obs_pass_at_k(o) for o in obs_list)
-        )
+        passed = sum(1 for obs_list in by_case.values() if _case_pass_at_k(obs_list))
         return passed / len(by_case)
 
     @property
@@ -160,7 +170,11 @@ class Measurement(BaseModel):
             or len(left) != len(self.observations)
             or len(right) != len(candidate.observations)
         ):
-            raise ValueError("Cannot compare different suites, missing cases or duplicate results.")
+            raise ValueError(
+                "Cannot compare different suites, missing cases or duplicate results. "
+                "If the baseline was saved by an older AutoEval version, re-run it with this "
+                "version so both runs score the same (case, check) pairs."
+            )
         changes = []
         order = ("broke", "flaky", "inconclusive", "still_failing", "fixed")
         for key, before in left.items():
@@ -188,10 +202,12 @@ class Measurement(BaseModel):
             cand_obs = right_by_case[case_id]
             base_ok = all(_obs_pass_pow_k(o) for o in base_obs)
             cand_ok = all(_obs_pass_pow_k(o) for o in cand_obs)
-            case_deltas.append(float(cand_ok) - float(base_ok))
             base_inconclusive = any(o.passed is None and not o.flaky for o in base_obs)
             cand_inconclusive = any(o.passed is None and not o.flaky for o in cand_obs)
+            # Inconclusive cases carry no evidence either way: keep them out of both the
+            # McNemar counts and the bootstrap deltas so the two statistics agree.
             if not base_inconclusive and not cand_inconclusive:
+                case_deltas.append(float(cand_ok) - float(base_ok))
                 if not base_ok and cand_ok:
                     case_fixed += 1
                 elif base_ok and not cand_ok:

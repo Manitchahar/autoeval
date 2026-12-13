@@ -313,4 +313,5 @@ def test_checklist_item_promotion_and_ppi_end_to_end():
         __import__("autoeval.models", fromlist=["ChecksFile"]).ChecksFile(checks=[seq_check]),
         traces,
     )
-    assert seq_val[0]["status"] == "validated"
+    # The corpus never calls edit_file, so the rule cannot fire here: vacuous, not validated.
+    assert seq_val[0]["status"] == "inconclusive"

@@ -122,7 +122,7 @@ class AutoEval:
             by_id,
             policy_path=policy_path,
             policy_text=text,
-            inspected_trace_ids=set(by_id) if not budget_usd else None,
+            inspected_trace_ids=set(scan.inspected_trace_ids or by_id),
         )
         if not checks.checks and all(
             t.messages and t.messages[-1].role == "assistant" and t.messages[-1].content.strip()
@@ -260,6 +260,10 @@ class AutoEval:
                             "max_tool_retries",
                             "tool_not_called_after",
                             "tool_schema",
+                            "claim_vs_outcome",
+                            "edit_without_verify",
+                            "near_duplicate_retry",
+                            "tool_sequence",
                         }
                     )
                 if trace.metrics.total_latency_ms <= 0:
@@ -282,6 +286,7 @@ class AutoEval:
                         details[case.case_id] = self._reference_evidence(source, trace)
             for check in case_checks:
                 votes = results[check.id]
+                abstained = next((v for v in votes if v.abstained), None)
                 flaky = len({v.passed for v in votes}) > 1
                 example = next((v for v in votes if not v.passed), votes[0])
                 reason = self.redactor.redact_text(example.reason, RedactionState())[:240]
@@ -295,10 +300,19 @@ class AutoEval:
                         case_id=case.case_id,
                         trace_id=case.trace_id,
                         check_id=check.id,
-                        passed=None if flaky or missing else example.passed,
+                        passed=None if flaky or missing or abstained else example.passed,
                         flaky=flaky,
-                        trial_passes=[bool(v.passed) for v in votes],
-                        reason="Missing measurement or tool evidence" if missing else reason,
+                        trial_passes=[bool(v.passed) and not v.abstained for v in votes],
+                        reason=(
+                            "Missing measurement or tool evidence"
+                            if missing
+                            else (
+                                "Judge abstained: "
+                                + self.redactor.redact_text(abstained.reason, RedactionState())[:220]
+                                if abstained and not flaky
+                                else reason
+                            )
+                        ),
                         step_index=example.step_index,
                     )
                 )

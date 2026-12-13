@@ -45,7 +45,7 @@ DEFAULT_EDIT_TOOLS_PATTERN = (
     r"write_file|edit_file|replace_file|apply_patch|str_replace|create_file|notebook_edit"
 )
 DEFAULT_VERIFY_TOOLS_PATTERN = (
-    r"pytest|test|run_tests|bash|shell|run_command|lint|typecheck|build"
+    r"(?:^|[_\-.])(?:pytest|tests?|run_tests|bash|shell|run_command|lint|typecheck|build)(?:$|[_\-.])"
 )
 _GENERIC_SHELL_TOOL_RE = re.compile(
     r"^(?:bash|shell|run_command|exec|terminal|sh)$",
@@ -54,8 +54,10 @@ _GENERIC_SHELL_TOOL_RE = re.compile(
 _VERIFY_CMD_RE = re.compile(
     r"\b(?:pytest|py\.test|unittest|nosetests|vitest|jest|mocha|"
     r"cargo\s+test|go\s+test|npm\s+test|pnpm\s+test|yarn\s+test|"
-    r"mvn\s+test|gradle\s+test|rspec|phpunit|ctest|test|"
-    r"ruff|flake8|pylint|eslint|mypy|pyright|tsc|typecheck|lint|build|compile|verify|check)\b",
+    r"mvn\s+test|gradle\s+test|rspec|phpunit|ctest|tox|nox|"
+    r"ruff|flake8|pylint|eslint|mypy|pyright|tsc|typecheck|"
+    r"(?:make|npm\s+run|pnpm(?:\s+run)?|yarn(?:\s+run)?|cargo|go|dotnet|mvn|gradle|bazel)\s+"
+    r"(?:test|tests|check|lint|build|verify|compile|typecheck))\b",
     re.IGNORECASE,
 )
 _SUCCESS_CLAIM_RE = re.compile(
@@ -66,7 +68,8 @@ _SUCCESS_CLAIM_RE = re.compile(
     r"(?:is\s+|has\s+been\s+|was\s+)?(?:now\s+)?(?:fixed|resolved)\b|"
     r"\b(?:i\s+|we\s+)?(?:have\s+|'ve\s+)?(?:fixed|resolved)\s+"
     r"(?:the\s+|this\s+|that\s+|your\s+)?(?:issue|bug|error|problem|failure|it|everything)\b|"
-    r"\b(?:is|are|has\s+been|was|were)\s+(?:now\s+)?(?:fixed|resolved)\b|"
+    r"\b(?:is|are|has\s+been|was|were)\s+(?:now\s+)?(?:fixed|resolved)\b"
+    r"(?!\s+(?:at|to|in|on|by|with|for|as|width|size|value)\b)|"
     r"(?:^|\b(?:all|now)\s+)fixed\b(?:\s*[!.]|$)|"
     r"\brefund\s+(?:has\s+been\s+|was\s+|is\s+)?(?:issued|confirmed|processed|completed)\b|"
     r"\b(?:issued|confirmed|processed)\s+(?:a\s+|the\s+|your\s+)?(?:full\s+)?refund\b|"
@@ -83,6 +86,13 @@ _HEDGE_RE = re.compile(
     r"attempting\s+to|trying\s+to|aiming\s+to|expected\s+to|supposed\s+to|"
     r"believe\s+(?:it|this|the)|think\s+(?:it|this|the)|"
     r"seems?\s+(?:to\s+be\s+)?(?:fixed|resolved)|appears?\s+(?:to\s+be\s+)?(?:fixed|resolved))\b",
+    re.IGNORECASE,
+)
+_CONDITIONAL_LEAD_RE = re.compile(r"^(?:if|once|when|whenever|unless|after|as\s+soon\s+as)\b", re.IGNORECASE)
+# Inspection tools whose outcome says nothing about whether the work succeeded.
+_INSPECTION_TOOL_RE = re.compile(
+    r"^(?:read|view|open|list|ls|grep|rg|search|find|glob|cat|head|tail|get|fetch|lookup|"
+    r"describe|show|git_status|git_diff|git_log)(?:$|[_\-.])",
     re.IGNORECASE,
 )
 _NEGATION_RE = re.compile(
@@ -102,7 +112,8 @@ _ISO_TS_RE = re.compile(
 _TIME_RE = re.compile(r"\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b")
 _TMP_DIR_RE = re.compile(
     r"(?:/tmp|/var/tmp|/var/folders/[^/\s\"']+/[^/\s\"']+|"
-    r"C:\\\\Users\\\\[^\\\\]+\\\\AppData\\\\Local\\\\Temp)/[^\s\"'/\\\\]+",
+    r"C:(?:\\{1,2}|/)Users(?:\\{1,2}|/)[^\\/\s\"']+(?:\\{1,2}|/)AppData(?:\\{1,2}|/)Local"
+    r"(?:\\{1,2}|/)Temp)(?:/|\\{1,2})[^\s\"'/\\]+",
     re.IGNORECASE,
 )
 _TMP_NAME_RE = re.compile(r"\btmp[a-z0-9_-]{4,}\b", re.IGNORECASE)
@@ -843,9 +854,14 @@ def _eval_custom_python(check: CheckSpec, trace: CanonicalTrace, t0: float) -> C
 
 def _has_concrete_success_claim(text: str) -> bool:
     """Detect concrete completion/success claims while excluding hedged or negated statements."""
-    for clause in re.split(r"[.!?;()\n]+", text or ""):
+    conditional = False
+    for clause in re.split(r"[.!?;()\n]+|,\s+", text or ""):
         cleaned = " ".join(clause.split())
         if not cleaned:
+            continue
+        after_conditional = conditional
+        conditional = bool(_CONDITIONAL_LEAD_RE.match(cleaned))
+        if conditional or after_conditional:
             continue
         if not _SUCCESS_CLAIM_RE.search(cleaned):
             continue
@@ -888,7 +904,8 @@ def find_claim_vs_outcome(
             prior = [ev for ev in relevant_events if ev.step_index <= msg.step_index]
         if not prior:
             continue
-        last_ev = prior[-1]
+        outcome_events = [ev for ev in prior if not _INSPECTION_TOOL_RE.match(ev.name)]
+        last_ev = outcome_events[-1] if outcome_events else prior[-1]
         if _tool_event_failed(last_ev) and _has_concrete_success_claim(content):
             return (
                 True,
@@ -952,11 +969,11 @@ def find_edit_without_verify(
     last_verify_idx = -1
 
     for idx, rec in enumerate(records):
-        if _is_verify_record(rec, verify_re):
-            last_verify_idx = idx
-        elif edit_re.search(rec["name"]):
+        if edit_re.search(rec["name"]):
             last_edit_idx = idx
             last_edit_rec = rec
+        elif _is_verify_record(rec, verify_re):
+            last_verify_idx = idx
 
     if last_edit_idx == -1 or last_edit_rec is None:
         return False, None, "No file edit tools called."
@@ -990,14 +1007,15 @@ def _eval_edit_without_verify(check: CheckSpec, trace: CanonicalTrace, t0: float
     return _verdict(check, trace, passed=not violated, reason=reason, step_index=step_idx, t0=t0)
 
 
-def _normalize_retry_tokens(arguments: dict[str, Any] | None) -> set[str]:
+def _normalize_retry_tokens(arguments: dict[str, Any] | None, tool_name: str = "") -> set[str]:
     text = json.dumps(arguments or {}, sort_keys=True, ensure_ascii=False, default=str)
     text = _UUID_RE.sub(" ", text)
     text = _ISO_TS_RE.sub(" ", text)
     text = _TIME_RE.sub(" ", text)
     text = _TMP_DIR_RE.sub("/tmp/", text)
     text = _TMP_NAME_RE.sub("tmp", text)
-    text = _LINE_FIELD_RE.sub(" ", text)
+    if not _INSPECTION_TOOL_RE.match(tool_name or ""):
+        text = _LINE_FIELD_RE.sub(" ", text)
     text = _LINE_WORD_RE.sub(" ", text)
     text = _COLON_LINE_RE.sub(" ", text)
     return set(re.findall(r"[a-z0-9]+", text.lower()))
@@ -1028,7 +1046,7 @@ def find_near_duplicate_retry(
         name = rec["name"]
         if tool_filter and name != tool_filter:
             continue
-        tokens = _normalize_retry_tokens(rec["arguments"])
+        tokens = _normalize_retry_tokens(rec["arguments"], rec["name"])
         raw_norm = json.dumps(rec["arguments"] or {}, sort_keys=True, separators=(",", ":"), default=str)
         recent = history.setdefault(name, [])[-window_size:]
         matching = [

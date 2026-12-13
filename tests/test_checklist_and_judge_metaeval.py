@@ -226,7 +226,7 @@ def test_missing_item_answers_abstain() -> None:
 def test_checklist_falls_back_to_holistic_verdict_when_items_missing() -> None:
     check = _checklist_check([_item("a")])
     verdict = evaluate_llm_judge(check, _trace("t1"), _Scripted(lambda _s, _u: {"passed": False, "reason": "r"}))
-    assert verdict.passed is False and "holistic verdict used" in verdict.reason
+    assert verdict.abstained is True and "holistic verdict unverified" in verdict.reason
     with pytest.raises(ValueError):
         evaluate_llm_judge(check, _trace("t1"), _Scripted(lambda _s, _u: {"nothing": 1}))
 

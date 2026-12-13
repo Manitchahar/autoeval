@@ -319,7 +319,6 @@ def compute_taxonomy_metrics(
 ) -> dict[str, Any]:
     """Compute AutoLibra-style taxonomy coverage and pairwise trace-set redundancy."""
     active = [m for m in modes if m.status not in ("dropped", "merged")]
-    findings_per_trace = Counter(f.trace_id for f in raw_findings)
 
     if not raw_findings:
         coverage = 1.0
@@ -340,7 +339,6 @@ def compute_taxonomy_metrics(
             norm_rule = _normalize_rule_id(f.rule_id)
             f_tokens = _canonical_tokens(f"{norm_rule} {f.title} {f.summary}")
             f_concept = _concept_key(f_tokens)
-            single_on_trace = findings_per_trace[f.trace_id] == 1
             is_covered = False
             for m, trace_set, m_rule, m_tokens, m_quotes in mode_meta:
                 if f.trace_id not in trace_set:
@@ -350,7 +348,6 @@ def compute_taxonomy_metrics(
                     or (f.evidence_quote and f.evidence_quote in m_quotes)
                     or _token_jaccard(f_tokens, m_tokens) >= 0.25
                     or (f_concept is not None and f_concept == _concept_key(m_tokens))
-                    or single_on_trace
                 ):
                     is_covered = True
                     break
@@ -750,6 +747,10 @@ def _cluster_findings(
         elif not f_fixed:
             best_sim = 0.0
             for cid, ptoks, pconcept in code_profiles:
+                # Fixed deterministic codes only absorb their own rule id (via aliases);
+                # a semantic finding must never be folded into a regex/primitive check.
+                if _is_fixed_deterministic_rule(cid):
+                    continue
                 sim = _token_jaccard(f_toks, ptoks)
                 if (sim >= 0.45 or (f_concept is not None and f_concept == pconcept)) and sim >= best_sim:
                     best_sim = sim
@@ -1032,6 +1033,11 @@ def run_scan(
         budget_usd=budget_usd,
         harness_used=harness_used,
         failure_modes=modes,
+        inspected_trace_ids=(
+            [t.trace_id for t in redacted_traces]
+            if harness_used == "offline"
+            else [t.trace_id for t in pass2_traces]
+        ),
     )
     store.save_scan(summary)
 

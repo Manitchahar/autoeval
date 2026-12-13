@@ -181,6 +181,8 @@ class ScanSummary(BaseModel):
     harness_used: str = "demo"
     failure_modes: list[FailureMode] = Field(default_factory=list)
     report_path: str | None = None
+    # Traces the semantic pass actually read. Empty for older scans (treat as unknown).
+    inspected_trace_ids: list[str] = Field(default_factory=list)
 
 
 class JudgeCalibrationMeta(BaseModel):

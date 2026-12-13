@@ -289,16 +289,21 @@ def build_regression_set(
         for c in checks.checks
         if c.mode_id is None
         or c.type in universal_types
-        or (c.type == "regex" and c.params.get("pattern") == r"\S")
+        or (c.type == "regex" and c.params.get("pattern") in (r"\S", r"\S+"))
     }
     all_check_ids = [c.id for c in checks.checks]
     cases: list[RegressionCase] = []
     for idx, (tr, bucket) in enumerate(selected, start=1):
         mode_ids = trace_to_modes.get(tr.trace_id, [])
         mode_set = set(mode_ids)
-        applicable = [
-            c.id for c in checks.checks if c.mode_id in mode_set or c.id in universal_ids
-        ] or list(all_check_ids)
+        # Cases tied to failure modes run their modes' checks plus universal invariants.
+        # Cases with no mode (happy paths) are guards against *any* new failure, so they
+        # run every check.
+        applicable = (
+            [c.id for c in checks.checks if c.mode_id in mode_set or c.id in universal_ids]
+            if mode_set
+            else []
+        ) or list(all_check_ids)
         expected_behavior, expected_source = _derive_expected_from_policy(
             tr, mode_ids, modes_by_id, policy_text
         )

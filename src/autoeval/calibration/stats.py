@@ -160,8 +160,9 @@ def estimate_pass_rate_ppi(
         props = [float(p) for p in propensities]
         if len(props) != n:
             raise ValueError("propensities must match human_y length")
-        if any(not math.isfinite(p) or p <= 0.0 for p in props):
-            raise ValueError("propensities must be finite and > 0")
+        if any(not math.isfinite(p) or p <= 0.0 or p > 1.0 for p in props):
+            raise ValueError("propensities must be finite and in (0, 1]")
+        n_clipped = sum(1 for p in props if p < 0.1)
         clipped = [max(0.1, p) for p in props]
         weights = [1.0 / p for p in clipped]
         w_sum = sum(weights)
@@ -170,6 +171,7 @@ def estimate_pass_rate_ppi(
     else:
         alpha = [1.0 / n] * n
         method = "ppi++"
+        n_clipped = 0
 
     y_mean = sum(a * yi for a, yi in zip(alpha, y))
     f_lab_mean = sum(a * fi for a, fi in zip(alpha, f_lab))
@@ -204,6 +206,10 @@ def estimate_pass_rate_ppi(
         )
     else:
         se_rect_sq = 0.0
+    if se_rect_sq <= 0.0:
+        # One label, or labels that all agree, carry no variance estimate of their own.
+        # Fall back to the smoothed binomial variance so the CI is never zero-width.
+        se_rect_sq = _proportion_variance(_clamp(y_mean), n)
     se_unlab_sq = (
         (lambda_hat**2) * (var_f_unlab / n_unlabeled)
         if (n_unlabeled > 0 and lambda_hat != 0.0)
@@ -220,6 +226,7 @@ def estimate_pass_rate_ppi(
         "n_labeled": n,
         "n_unlabeled": n_unlabeled,
         "method": method,
+        "n_propensities_clipped": n_clipped,
     }
 
 

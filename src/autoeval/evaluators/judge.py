@@ -136,15 +136,18 @@ def _normalize(text: str) -> str:
 
 
 def _trace_haystacks(trace: CanonicalTrace, transcript: str) -> list[str]:
-    parts: list[str] = [transcript]
+    del transcript  # framing like "[step 0] USER:" / "[OK]" is not trace content
+    parts: list[str] = []
     for redacted in (True, False):
         for msg in trace.effective_messages(redacted=redacted):
             parts.append(msg.content)
             for tc in msg.tool_calls:
+                parts.append(tc.name)
                 parts.append(json.dumps(tc.arguments, ensure_ascii=False))
                 if tc.raw_arguments:
                     parts.append(tc.raw_arguments)
         for ev in trace.effective_tool_events(redacted=redacted):
+            parts.append(ev.name)
             parts.append(ev.result_text)
             parts.append(json.dumps(ev.arguments, ensure_ascii=False))
             if ev.result is not None:
@@ -152,6 +155,9 @@ def _trace_haystacks(trace: CanonicalTrace, transcript: str) -> list[str]:
             if ev.error_message:
                 parts.append(ev.error_message)
     return [_normalize(p) for p in parts if p]
+
+
+_MIN_QUOTE_CHARS = 3
 
 
 def quote_in_trace(quote: str, trace: CanonicalTrace, transcript: str | None = None) -> bool:
@@ -165,7 +171,7 @@ def quote_in_trace(quote: str, trace: CanonicalTrace, transcript: str | None = N
         return False
     fragments = [f.strip("\"' .") for f in re.split(r"\.\.\.|…", norm)]
     fragments = [f for f in fragments if f]
-    if not fragments:
+    if not fragments or sum(len(f) for f in fragments) < _MIN_QUOTE_CHARS:
         return False
     haystacks = _trace_haystacks(trace, transcript or format_trace_for_judge(trace))
     return all(any(frag in hay for hay in haystacks) for frag in fragments)
@@ -332,8 +338,8 @@ def _evaluate_checklist(
         if passed is None:
             raise ValueError("Judge returned no checklist answers and no boolean verdict. Retry before scoring.")
         reason = str(parsed.get("reason") or resp.content[:200] or "Judge returned no reason.")
-        reason += " [checklist answers missing; holistic verdict used]"
-        return passed, False, reason, _parse_step(parsed.get("step_index")), [], resp
+        reason += " [checklist answers missing; holistic verdict unverified, abstaining]"
+        return passed, True, reason, _parse_step(parsed.get("step_index")), [], resp
 
     by_id: dict[str, dict[str, Any]] = {}
     for entry in raw_items:

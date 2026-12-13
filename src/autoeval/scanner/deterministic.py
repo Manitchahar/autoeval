@@ -45,7 +45,7 @@ DEFAULT_LATENCY_THRESHOLD_MS = 15_000.0
 
 _EDIT_BEFORE_READ_MUST_FOLLOW: list[list[str]] = [
     [
-        r"read_file|view_file|open_file|cat|grep|search|list_dir",
+        r"read_file|view_file|open_file|(?:^|_)(?:cat|grep|rg|search)(?:$|_)|list_dir",
         r"edit_file|replace_file|apply_patch|str_replace|notebook_edit",
     ]
 ]
