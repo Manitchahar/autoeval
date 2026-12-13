@@ -13,7 +13,8 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from autoeval.models import utc_now
+from autoeval.models import CanonicalTrace, RegressionSet, utc_now
+from autoeval.store import AutoEvalStore
 
 LOCK_NAME = "suite.lock"
 SUITE_FILES = ("checks.yaml", "regression_set.json")
@@ -59,11 +60,30 @@ def suite_warnings(base: Path) -> list[str]:
     return warnings
 
 
+def input_hash(base: Path) -> str:
+    """Bind the suite to actual scoring inputs, independent of import time."""
+    path = base / "regression_set.json"
+    cases = RegressionSet.model_validate_json(path.read_bytes()).cases if path.exists() else []
+    wanted = {c.trace_id for c in cases}
+    traces = AutoEvalStore(root=base).list_traces() if wanted else []
+    selected = {t.trace_id: t for t in traces if t.trace_id in wanted}
+    if len(selected) != len(wanted):
+        raise ValueError(f"Missing {len(wanted)-len(selected)}/{len(wanted)} regression traces. Import the original data.")
+    return trace_digest(selected)
+
+
+def trace_digest(traces: dict[str, CanonicalTrace]) -> str:
+    records = [traces[k].model_dump(mode="json", exclude={"imported_at", "created_at"})
+               for k in sorted(traces)]
+    return hashlib.sha256(json.dumps(records, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
 def write_lock(base: Path) -> dict[str, Any]:
     hashes = suite_hashes(base)
     if "checks.yaml" not in hashes:
         raise FileNotFoundError("checks.yaml not found; run `autoeval generate` first.")
-    lock = {"version": 1, "frozen_at": utc_now().isoformat(), "files": hashes}
+    lock = {"version": 2, "frozen_at": utc_now().isoformat(), "files": hashes,
+            "inputs": input_hash(base)}
     (base / LOCK_NAME).write_text(json.dumps(lock, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return lock
 
@@ -74,9 +94,12 @@ def verify_lock(base: Path) -> list[str]:
     if not lock_path.exists():
         return [f"{LOCK_NAME} not found; run `autoeval freeze` first."]
     try:
-        frozen = json.loads(lock_path.read_text(encoding="utf-8-sig")).get("files", {})
-    except (ValueError, AttributeError):
+        lock = json.loads(lock_path.read_text(encoding="utf-8-sig"))
+    except ValueError:
         return [f"{LOCK_NAME} is not valid JSON."]
+    if not isinstance(lock, dict) or lock.get("version") != 2 or not isinstance(lock.get("files"), dict):
+        return ["Invalid or obsolete suite.lock. Review inputs and run `autoeval freeze`."]
+    frozen = lock["files"]
     current = suite_hashes(base)
     problems = []
     for name in sorted(set(frozen) | set(current)):
@@ -86,4 +109,10 @@ def verify_lock(base: Path) -> list[str]:
             problems.append(f"{name} exists but was not part of the frozen suite.")
         elif frozen[name] != current[name]:
             problems.append(f"{name} changed since it was frozen.")
+    if not problems:
+        try:
+            if lock.get("inputs") != input_hash(base):
+                problems.append("Regression trace contents changed since the suite was frozen.")
+        except ValueError as exc:
+            problems.append(str(exc))
     return problems
