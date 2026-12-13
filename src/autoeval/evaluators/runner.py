@@ -87,6 +87,27 @@ def _compute_prod_pass_rate(
     return est
 
 
+def validate_suite(checks: ChecksFile, regression: RegressionSet | None,
+                   traces: dict[str, CanonicalTrace], *, require_cases: bool = False) -> None:
+    """Check the entire denominator before calling a judge or writing back any scores."""
+    ids = {c.id for c in checks.checks}
+    if not ids or len(ids) != len(checks.checks) or any(not key.strip() for key in ids):
+        raise ValueError("Provide at least one check and unique nonempty check IDs.")
+    cases = regression.cases if regression else []
+    if require_cases and not cases:
+        raise ValueError("A regression gate requires at least one regression case.")
+    for field in ("case_id", "trace_id"):
+        keys = {getattr(case, field) for case in cases}
+        if len(keys) != len(cases) or any(not key.strip() for key in keys):
+            raise ValueError(f"Duplicate or empty {field} in regression set.")
+    missing = {case.trace_id for case in cases} - traces.keys()
+    if missing:
+        raise ValueError(f"Missing {len(missing)}/{len(cases)} regression traces. Import the original data.")
+    for case in cases:
+        if set(case.applicable_check_ids) - ids:
+            raise ValueError(f"Unknown check reference in case {case.case_id}. Regenerate the suite.")
+
+
 def run_evals(
     store: AutoEvalStore,
     checks_file: ChecksFile,
@@ -101,6 +122,9 @@ def run_evals(
     all_traces = store.list_traces()
     traces_by_id: dict[str, CanonicalTrace] = {t.trace_id: t for t in all_traces}
     checks = checks_file.checks
+    validate_suite(checks_file, regression_set, traces_by_id)
+    if not (regression_set and regression_set.cases) and (not all_traces or prod_sample_size <= 0):
+        raise ValueError("No traces to evaluate. Import traces or select a nonempty sample.")
 
     # Pool 1: Production Random Sample
     rng = random.Random(seed)
@@ -137,10 +161,7 @@ def run_evals(
     reg_passed = 0
     if regression_set is not None:
         for case in regression_set.cases:
-            tr = traces_by_id.get(case.trace_id) or store.get_trace(case.trace_id)
-            if tr is None:
-                continue
-            traces_by_id[tr.trace_id] = tr
+            tr = traces_by_id[case.trace_id]
             reg_n += 1
             tr_verdicts = _verdicts_for(tr)
             if all(v.passed for v in tr_verdicts):

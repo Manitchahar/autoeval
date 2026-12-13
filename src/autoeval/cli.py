@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import sys
 import webbrowser
@@ -13,6 +14,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from autoeval import suite_lock
 from autoeval.calibration.server import run_calibration_server
 from autoeval.config import AutoEvalConfig, load_config, save_config
 from autoeval.demo import generate_demo_workspace
@@ -249,6 +251,9 @@ def scan(
 def generate(
     policy: Path | None = typer.Option(None, "--policy", help="Policy doc used to derive expected behavior"),
     max_cases: int = typer.Option(50, "--max-cases", help="Max regression set cases"),
+    max_per_mode: int | None = typer.Option(
+        None, "--max-per-mode", min=1, help="Max failure cases per failure mode (default: 20% of --max-cases)"
+    ),
     yes: bool = typer.Option(False, "--yes", "-y", help="Accept all modes non-interactively"),
     root: Path | None = typer.Option(None, "--root", hidden=True),
 ) -> None:
@@ -300,6 +305,7 @@ def generate(
         policy_text=policy_text,
         policy_path=policy_path_str,
         max_cases=max_cases,
+        max_per_mode=max_per_mode,
     )
     reg_path = save_regression_set(reg_set, base / "regression_set.json")
 
@@ -340,17 +346,46 @@ def calibrate(
 
 
 @app.command()
+def freeze(
+    root: Path | None = typer.Option(None, "--root", hidden=True),
+) -> None:
+    """Hash `checks.yaml` + `regression_set.json` into `suite.lock` for `run --frozen`."""
+    base = _resolve_root(root)
+    for warning in suite_lock.suite_warnings(base):
+        console.print(f"  [yellow]ℹ {warning}[/yellow]")
+    try:
+        lock = suite_lock.write_lock(base)
+    except (FileNotFoundError, ValueError) as exc:
+        console.print(f"[yellow]{exc}[/yellow]")
+        raise typer.Exit(code=1) from exc
+    console.print(
+        f"[green]✓[/green] Froze {', '.join(lock['files'])} into [bold]{base / suite_lock.LOCK_NAME}[/bold]"
+    )
+
+
+@app.command()
 def run(
     prod_sample: int = typer.Option(50, "--prod-sample", help="Random sample size for Prod Pass Rate"),
     write_back: bool = typer.Option(False, "--write-back", help="Write idempotent scores back to Langfuse"),
-    fail_under: float = typer.Option(
-        0.0, "--fail-under", help="Exit with code 1 if regression pass rate falls below this (0.0-1.0)"
+    fail_under: float | None = typer.Option(
+        None, "--fail-under", help="Exit with code 1 if regression pass rate falls below this (0.0-1.0)"
+    ),
+    frozen: bool = typer.Option(
+        False, "--frozen", help="Exit with code 1 unless the suite matches `suite.lock` (see `autoeval freeze`)"
     ),
     demo: bool = typer.Option(False, "--demo", help="Use DemoLLMClient"),
     root: Path | None = typer.Option(None, "--root", hidden=True),
 ) -> None:
     """Evaluate Prod Random Sample and Curated Regression Set separately, with optional write-back."""
     base = _resolve_root(root)
+    if fail_under is not None and not (math.isfinite(fail_under) and 0 <= fail_under <= 1):
+        raise typer.BadParameter("--fail-under must be in [0, 1].")
+    if frozen or (base / suite_lock.LOCK_NAME).exists():
+        problems = suite_lock.verify_lock(base)
+        for problem in problems:
+            console.print(f"  [{'red' if frozen else 'yellow'}]{'✗' if frozen else 'ℹ'} {problem}[/]")
+        if problems and frozen:
+            raise typer.Exit(code=1)
     cfg = load_config(base)
     store = AutoEvalStore(root=base)
     checks_path = base / "checks.yaml"
@@ -361,6 +396,9 @@ def run(
     checks_file = load_checks(checks_path)
     reg_path = base / "regression_set.json"
     reg_set = load_regression_set(reg_path) if reg_path.exists() else None
+    if (frozen or fail_under is not None) and not (reg_set and reg_set.cases):
+        console.print("[red]A regression gate requires at least one regression case.[/red]")
+        raise typer.Exit(code=1)
     llm_client = build_llm_client(cfg.api, demo=demo or cfg.harness.provider == "demo")
 
     wb_fn = None
@@ -374,14 +412,14 @@ def run(
         lf = LangfuseClient(host=cfg.langfuse.host, public_key=pub, secret_key=sec)
         wb_fn = lambda verdicts, traces_by_id: write_scores_to_langfuse(lf, verdicts, traces_by_id)
 
-    summary = run_evals(
-        store,
-        checks_file,
-        reg_set,
-        llm_client,
-        prod_sample_size=prod_sample,
-        write_back_fn=wb_fn,
-    )
+    try:
+        summary = run_evals(
+            store, checks_file, reg_set, llm_client,
+            prod_sample_size=prod_sample, write_back_fn=wb_fn,
+        )
+    except ValueError as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(code=1) from exc
 
     if summary.prod_pass_rate:
         est = summary.prod_pass_rate
@@ -407,7 +445,7 @@ def run(
             f"  [green]✓[/green] Wrote [bold]{summary.written_back_count}[/bold] idempotent scores to Langfuse"
         )
 
-    if fail_under > 0.0 and summary.regression_n > 0 and summary.regression_pass_rate < fail_under:
+    if fail_under is not None and summary.regression_passed / summary.regression_n < fail_under:
         console.print(
             f"[red]✗ Regression pass rate {summary.regression_pass_rate:.1%} is below threshold {fail_under:.1%}[/red]"
         )

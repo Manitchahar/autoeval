@@ -16,9 +16,11 @@ Design invariants
 
 from __future__ import annotations
 
+import difflib
 import getpass
 import hashlib
 import importlib
+import json
 import random
 import threading
 import uuid
@@ -110,6 +112,21 @@ def _judge_mod() -> Any:
 
 def _rubric_hash(rubric: str) -> str:
     return hashlib.sha1(rubric.encode()).hexdigest()[:12]
+
+
+def _judge_spec_hash(check: CheckSpec) -> str:
+    payload = json.dumps(
+        {
+            "name": check.name,
+            "description": check.description,
+            "rubric": check.rubric,
+            "examples": check.examples,
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+        default=str,
+    )
+    return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:12]
 
 
 def _stable_rank(seed: str, trace_id: str) -> str:
@@ -225,6 +242,29 @@ def _jsonable(obj: Any) -> Any:
 # ---------------------------------------------------------------------------
 
 
+def _counts_from_split(
+    labels: list[HumanLabel],
+    tune: list[HumanLabel],
+    held: list[HumanLabel],
+) -> dict[str, Any]:
+    decided = [lb for lb in labels if lb.verdict in ("pass", "fail")]
+    return {
+        "total_labels": len(decided),
+        "skipped": sum(1 for lb in labels if lb.verdict == "skip"),
+        "n_human_fail": sum(1 for lb in decided if lb.verdict == "fail"),
+        "n_human_pass": sum(1 for lb in decided if lb.verdict == "pass"),
+        "tune_n": len(tune),
+        "held_out_n": len(held),
+        "held_out_n_fail": sum(1 for lb in held if lb.verdict == "fail"),
+        "target_labels": TARGET_LABELS,
+    }
+
+
+def _balanced_accuracy(metrics: dict[str, Any]) -> float | None:
+    tpr, tnr = metrics.get("tpr"), metrics.get("tnr")
+    return (tpr + tnr) / 2 if tpr is not None and tnr is not None else None
+
+
 class _CalibrationState:
     def __init__(self, root: Path, demo: bool) -> None:
         self.root = root.resolve()
@@ -234,11 +274,12 @@ class _CalibrationState:
         self.llm: LLMClient = build_llm_client(self.cfg.api, demo=demo)
         self.checks_path = self.root / "checks.yaml"
         self.labels_path = self.root / "labels.jsonl"
+        self.split_state_path = self.root / "calibration_splits.json"
         self.annotator = _annotator()
         self._lock = threading.Lock()
-        # (check_id, rubric_version, rubric_hash) -> {trace_id: CheckVerdict}
+        # (check_id, rubric_version, judge_spec_hash) -> {trace_id: CheckVerdict}
         self._judge_cache: dict[tuple[str, int, str], dict[str, CheckVerdict]] = {}
-        self._previews: dict[str, dict[str, Any]] = {}
+        self._previews: dict[str, tuple[str, dict[str, Any]]] = {}
         self.judge_errors: dict[tuple[str, int, str], dict[str, str]] = {}
 
     # ---- checks -----------------------------------------------------------
@@ -249,10 +290,16 @@ class _CalibrationState:
         checks_file = _checks_mod().load_checks(self.checks_path)
         return [c for c in checks_file.checks if c.type == "llm_judge"]
 
-    def get_check(self, check_id: str) -> CheckSpec:
+    def _find_check(self, check_id: str) -> CheckSpec | None:
         for c in self.judge_checks():
             if c.id == check_id:
                 return c
+        return None
+
+    def get_check(self, check_id: str) -> CheckSpec:
+        check = self._find_check(check_id)
+        if check is not None:
+            return check
         raise HTTPException(status_code=404, detail=f"LLM judge check `{check_id}` not found")
 
     # ---- labels -----------------------------------------------------------
@@ -262,33 +309,35 @@ class _CalibrationState:
             return []
         return list(_labels_mod().load_labels(self.labels_path, check_id))
 
-    def split(self, labels: list[HumanLabel]) -> tuple[list[HumanLabel], list[HumanLabel]]:
+    def split(
+        self, labels: list[HumanLabel], check: CheckSpec | None = None
+    ) -> tuple[list[HumanLabel], list[HumanLabel]]:
         decided = [lb for lb in labels if lb.verdict in ("pass", "fail")]
         if not decided:
             return [], []
-        tune, held = _labels_mod().split_tune_held_out(labels)
+        check_id = decided[0].check_id
+        if check is None:
+            check = self._find_check(check_id)
+        labels_mod = _labels_mod()
+        pins = labels_mod.check_pins(
+            labels_mod.load_split_state(self.split_state_path), check_id
+        )
+        tune_only = labels_mod.check_example_trace_ids(check) if check is not None else None
+        tune, held = labels_mod.split_tune_held_out(
+            labels, pinned=pins, tune_only_ids=tune_only
+        )
         return list(tune), list(held)
 
-    def counts(self, check_id: str) -> dict[str, Any]:
+    def counts(self, check_id: str, check: CheckSpec | None = None) -> dict[str, Any]:
         labels = self.labels(check_id)
-        decided = [lb for lb in labels if lb.verdict in ("pass", "fail")]
-        tune, held = self.split(labels)
-        return {
-            "total_labels": len(decided),
-            "skipped": sum(1 for lb in labels if lb.verdict == "skip"),
-            "n_human_fail": sum(1 for lb in decided if lb.verdict == "fail"),
-            "n_human_pass": sum(1 for lb in decided if lb.verdict == "pass"),
-            "tune_n": len(tune),
-            "held_out_n": len(held),
-            "held_out_n_fail": sum(1 for lb in held if lb.verdict == "fail"),
-            "target_labels": TARGET_LABELS,
-        }
+        tune, held = self.split(labels, check=check)
+        return _counts_from_split(labels, tune, held)
 
     # ---- judge (cached per rubric version) --------------------------------
 
     @staticmethod
     def _cache_key(check: CheckSpec) -> tuple[str, int, str]:
-        return (check.id, check.calibration.rubric_version, _rubric_hash(check.rubric))
+        return (check.id, check.calibration.rubric_version, _judge_spec_hash(check))
 
     def evaluate_cached(
         self, check: CheckSpec, trace: CanonicalTrace, llm_client: LLMClient | None = None
@@ -341,13 +390,61 @@ class _CalibrationState:
 
     # ---- previews ---------------------------------------------------------
 
-    def remember_preview(self, check_id: str, preview: dict[str, Any]) -> None:
-        with self._lock:
-            self._previews[check_id] = preview
+    def preview_fingerprint(self, check: CheckSpec, labels: list[HumanLabel]) -> str:
+        tune, held = self.split(labels, check=check)
+        payload = json.dumps(
+            {
+                "check_id": check.id,
+                "rubric_version": check.calibration.rubric_version,
+                "judge_spec_hash": _judge_spec_hash(check),
+                "labels": [
+                    [
+                        lb.label_id,
+                        lb.trace_id,
+                        lb.verdict,
+                        lb.note,
+                        _utc_dt(lb.created_at).isoformat(),
+                    ]
+                    for lb in sorted(labels, key=lambda item: (item.trace_id, item.label_id))
+                ],
+                "tune_ids": [lb.trace_id for lb in tune],
+                "held_ids": [lb.trace_id for lb in held],
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+        )
+        return hashlib.sha1(payload.encode("utf-8")).hexdigest()
 
-    def last_preview(self, check_id: str) -> dict[str, Any] | None:
+    def remember_preview(
+        self, check_id: str, preview: dict[str, Any], *, fingerprint: str = ""
+    ) -> None:
         with self._lock:
-            return self._previews.get(check_id)
+            self._previews[check_id] = (fingerprint, preview)
+
+    def last_preview(
+        self,
+        check_id: str,
+        *,
+        check: CheckSpec | None = None,
+        labels: list[HumanLabel] | None = None,
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            entry = self._previews.get(check_id)
+        if entry is None:
+            return None
+        fp, preview = entry
+        if fp:
+            resolved_check = check if check is not None else self._find_check(check_id)
+            resolved_labels = labels if labels is not None else self.labels(check_id)
+            if (
+                resolved_check is None
+                or self.preview_fingerprint(resolved_check, resolved_labels) != fp
+            ):
+                with self._lock:
+                    if self._previews.get(check_id) is entry:
+                        self._previews.pop(check_id, None)
+                return None
+        return preview
 
     def forget_preview(self, check_id: str) -> None:
         with self._lock:
@@ -410,7 +507,7 @@ def _enrich_disagreements(
 def _build_stats(state: _CalibrationState, check: CheckSpec, prod_sample: int) -> dict[str, Any]:
     labels = state.labels(check.id)
     decided = [lb for lb in labels if lb.verdict in ("pass", "fail")]
-    tune, held = state.split(labels)
+    tune, held = state.split(labels, check=check)
     tune_ids = {lb.trace_id for lb in tune}
     held_ids = {lb.trace_id for lb in held}
 
@@ -491,7 +588,7 @@ def _build_stats(state: _CalibrationState, check: CheckSpec, prod_sample: int) -
 
     return {
         "check": _check_payload(check),
-        "counts": state.counts(check.id),
+        "counts": _counts_from_split(labels, tune, held),
         "judge_errors": {
             "count": len(errors),
             "example": next(iter(errors.values()), None),
@@ -506,7 +603,7 @@ def _build_stats(state: _CalibrationState, check: CheckSpec, prod_sample: int) -
         },
         "prod_estimate": prod_estimate,
         "labeled_history": history,
-        "last_preview": state.last_preview(check.id),
+        "last_preview": state.last_preview(check.id, check=check, labels=labels),
     }
 
 
@@ -545,7 +642,8 @@ def _uncertain(trace: CanonicalTrace) -> bool:
 
 def _build_queue(state: _CalibrationState, check: CheckSpec, limit: int) -> dict[str, Any]:
     labeled = {lb.trace_id for lb in state.labels(check.id)}
-    traces = [t for t in state.store.list_traces() if t.trace_id not in labeled]
+    excluded = labeled | _labels_mod().check_example_trace_ids(check)
+    traces = [t for t in state.store.list_traces() if t.trace_id not in excluded]
     flagged_ids = _flagged_trace_ids(state, check)
     seed = f"queue:{check.id}"
 
@@ -599,7 +697,7 @@ def create_calibration_app(root: Path, *, demo: bool = False) -> FastAPI:
         items = []
         for c in checks:
             payload = _check_payload(c)
-            payload.update(state.counts(c.id))
+            payload.update(state.counts(c.id, check=c))
             items.append(payload)
         return {
             "checks": items,
@@ -625,7 +723,7 @@ def create_calibration_app(root: Path, *, demo: bool = False) -> FastAPI:
 
     @app.post("/api/labels")
     def post_label(body: LabelIn) -> dict[str, Any]:
-        state.get_check(body.check_id)
+        check = state.get_check(body.check_id)
         if state.store.get_trace(body.trace_id) is None:
             raise HTTPException(status_code=404, detail=f"trace `{body.trace_id}` not found")
         label = HumanLabel(
@@ -637,7 +735,11 @@ def create_calibration_app(root: Path, *, demo: bool = False) -> FastAPI:
             annotator=state.annotator,
         )
         _labels_mod().append_label(state.labels_path, label)
-        return {"label": label.model_dump(mode="json"), "counts": state.counts(body.check_id)}
+        state.forget_preview(body.check_id)
+        return {
+            "label": label.model_dump(mode="json"),
+            "counts": state.counts(body.check_id, check=check),
+        }
 
     @app.get("/api/stats")
     def stats(
@@ -651,85 +753,132 @@ def create_calibration_app(root: Path, *, demo: bool = False) -> FastAPI:
     def calibrate_preview(body: CalibratePreviewIn) -> dict[str, Any]:
         check = state.get_check(body.check_id)
         labels = state.labels(check.id)
-        tune, held = state.split(labels)
-        if not tune or not held:
-            raise HTTPException(
-                status_code=400,
-                detail="Need labels in both Tune and Held-Out splits before calibrating.",
-            )
         traces_by_id: dict[str, CanonicalTrace] = {}
         for lb in labels:
             t = state.store.get_trace(lb.trace_id)
             if t is not None:
                 traces_by_id[lb.trace_id] = t
+        available = [lb for lb in labels if lb.trace_id in traces_by_id]
+        tune, held = state.split(available, check=check)
+        if not tune or not held:
+            raise HTTPException(
+                status_code=400,
+                detail="Need labels in both Tune and Held-Out splits before calibrating.",
+            )
         try:
             preview = _optimizer_mod().propose_calibration(
-                check, labels, traces_by_id, state.llm, evaluate_fn=state.evaluate_cached
+                check, labels, traces_by_id, state.llm, evaluate_fn=state.evaluate_cached,
+                split_state_path=state.split_state_path,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         payload = _jsonable(preview)
-        state.remember_preview(check.id, payload)
+        fp = state.preview_fingerprint(check, labels)
+        state.remember_preview(check.id, payload, fingerprint=fp)
         return payload
 
     @app.post("/api/calibrate/apply")
     def calibrate_apply(body: CalibrateApplyIn) -> dict[str, Any]:
         check = state.get_check(body.check_id)
         optimizer = _optimizer_mod()
-        if not body.new_rubric.strip():
-            raise HTTPException(status_code=400, detail="The new rubric is empty.")
-        # Never trust client-supplied Held-Out metrics: require server preview or evaluate Held-Out authoritatively.
-        authoritative = state.last_preview(body.check_id)
+        labels_mod = _labels_mod()
         edited_rubric = body.new_rubric.strip()
+        if not edited_rubric:
+            raise HTTPException(status_code=400, detail="The new rubric is empty.")
+        if body.preview:
+            client_old_rubric = body.preview.get("old_rubric")
+            if isinstance(client_old_rubric, str) and client_old_rubric != check.rubric:
+                raise HTTPException(
+                    status_code=409,
+                    detail="The check changed after this calibration preview was created. Re-run calibration to get a fresh preview.",
+                )
+            client_old_ver = body.preview.get("old_rubric_version")
+            if (
+                isinstance(client_old_ver, int)
+                and client_old_ver != check.calibration.rubric_version
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail="The check changed after this calibration preview was created. Re-run calibration to get a fresh preview.",
+                )
 
-        if authoritative is not None:
+        # Never trust client-supplied or stale Held-Out metrics: require a fresh server preview or evaluate Held-Out authoritatively.
+        labels = state.labels(check.id)
+        tune, held = state.split(labels, check=check)
+        authoritative = state.last_preview(body.check_id, check=check, labels=labels)
+
+        if (
+            authoritative is not None
+            and edited_rubric == str(authoritative.get("new_rubric", "")).strip()
+        ):
             raw = dict(authoritative)
             raw["check_id"] = body.check_id
-            original_proposed = str(raw.get("new_rubric", "")).strip()
-            if edited_rubric != original_proposed:
-                labels = state.labels(check.id)
-                tune, held = state.split(labels)
-                candidate_check = check.model_copy(update={"rubric": edited_rubric})
-                held_verdicts: dict[str, bool] = {}
-                for lb in held:
-                    tr = state.store.get_trace(lb.trace_id)
-                    if tr is not None:
-                        v = state.evaluate_cached(candidate_check, tr)
-                        held_verdicts[lb.trace_id] = v.passed
-                raw["tune_n"] = len(tune)
-                raw["held_out_n"] = len(held)
-                raw["after_held_out"] = _stats_mod().compute_judge_metrics(held, held_verdicts)
-                raw["new_rubric"] = edited_rubric
-            else:
-                raw["new_rubric"] = original_proposed
+            raw["new_rubric"] = str(authoritative.get("new_rubric", "")).strip()
         else:
-            labels = state.labels(check.id)
-            tune, held = state.split(labels)
             if not held:
                 raise HTTPException(
                     status_code=400,
                     detail="No calibration preview or Held-Out labels available to verify rubric.",
                 )
             candidate_check = check.model_copy(update={"rubric": edited_rubric})
-            held_verdicts = {}
+            held_verdicts: dict[str, bool] = {}
             for lb in held:
                 tr = state.store.get_trace(lb.trace_id)
                 if tr is not None:
                     v = state.evaluate_cached(candidate_check, tr)
                     held_verdicts[lb.trace_id] = v.passed
-            raw = {
-                "check_id": body.check_id,
-                "old_rubric": check.rubric,
-                "new_rubric": edited_rubric,
-                "rationale": "Direct rubric edit verified on Held-Out split.",
-                "tune_n": len(tune),
-                "held_out_n": len(held),
-                "before_held_out": {},
-                "after_held_out": _stats_mod().compute_judge_metrics(held, held_verdicts),
-                "tune_disagreements_used": 0,
-                "improved_on_held_out": False,
-                "unified_diff": "",
-            }
+            after_held_out = _stats_mod().compute_judge_metrics(held, held_verdicts)
+            if after_held_out["n_total"] <= 0:
+                raise HTTPException(
+                    status_code=400,
+                    detail="No Held-Out labels available to verify rubric.",
+                )
+            labels_mod.record_split_use(
+                state.split_state_path,
+                check.id,
+                tune,
+                held,
+                tune_only_ids=labels_mod.check_example_trace_ids(check),
+            )
+            diff = "\n".join(difflib.unified_diff(
+                check.rubric.splitlines(), edited_rubric.splitlines(),
+                fromfile="old rubric", tofile="new rubric", lineterm="",
+            ))
+            examples_hash = optimizer.check_examples_hash(check)
+            held_ids = [lb.trace_id for lb in held if lb.trace_id in held_verdicts]
+            if authoritative is not None:
+                raw = dict(authoritative)
+                raw["check_id"] = body.check_id
+                raw["new_rubric"] = edited_rubric
+                raw["tune_n"] = len(tune)
+                raw["held_out_n"] = after_held_out["n_total"]
+                raw["after_held_out"] = after_held_out
+                before_score = _balanced_accuracy(raw.get("before_held_out") or {})
+                after_score = _balanced_accuracy(after_held_out)
+                raw["improved_on_held_out"] = (
+                    before_score is not None and after_score is not None and after_score > before_score
+                )
+                raw["unified_diff"] = diff
+                raw["old_rubric_version"] = check.calibration.rubric_version
+                raw["examples_hash"] = examples_hash
+                raw["held_out_trace_ids"] = held_ids
+            else:
+                raw = {
+                    "check_id": body.check_id,
+                    "old_rubric": check.rubric,
+                    "new_rubric": edited_rubric,
+                    "rationale": "Direct rubric edit verified on Held-Out split.",
+                    "tune_n": len(tune),
+                    "held_out_n": after_held_out["n_total"],
+                    "before_held_out": {},
+                    "after_held_out": after_held_out,
+                    "tune_disagreements_used": 0,
+                    "improved_on_held_out": False,
+                    "unified_diff": diff,
+                    "old_rubric_version": check.calibration.rubric_version,
+                    "examples_hash": examples_hash,
+                    "held_out_trace_ids": held_ids,
+                }
 
         try:
             preview = optimizer.CalibrationPreview.model_validate(raw)
