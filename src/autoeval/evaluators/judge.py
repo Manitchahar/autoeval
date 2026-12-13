@@ -8,7 +8,7 @@ from typing import Any
 
 from autoeval.llm import LLMClient
 from autoeval.models import CanonicalTrace, CheckSpec, CheckVerdict
-from autoeval.redaction import redact_trace
+from autoeval.redaction import redact_trace, redacted_system_prompt
 
 
 def _strip_json_fences(text: str) -> str:
@@ -21,14 +21,13 @@ def _strip_json_fences(text: str) -> str:
 
 def format_trace_for_judge(trace: CanonicalTrace) -> str:
     """Render redacted messages and tool events into a clean transcript for LLM judging."""
-    safe = (
-        trace
-        if trace.redacted_messages or not trace.messages
-        else redact_trace(trace)
+    needs_redaction = (bool(trace.messages) and not trace.redacted_messages) or (
+        bool(trace.tool_events) and not trace.redacted_tool_events
     )
+    safe = redact_trace(trace) if needs_redaction else trace
     lines: list[str] = [f"TRACE_ID: {safe.trace_id}"]
     if safe.system_prompt:
-        lines.append(f"[system]: {safe.system_prompt}")
+        lines.append(f"[system]: {redacted_system_prompt(safe)}")
 
     for msg in safe.effective_messages(redacted=True):
         lines.append(f"[step {msg.step_index}] {msg.role.upper()}: {msg.content}")
@@ -98,10 +97,16 @@ def evaluate_llm_judge(
     except (ValueError, TypeError):
         parsed = {}
 
-    passed = bool(parsed.get("passed", False))
+    raw_passed = parsed.get("passed", False)
+    if isinstance(raw_passed, bool):
+        passed = raw_passed
+    elif isinstance(raw_passed, str):
+        passed = raw_passed.strip().lower() == "true"
+    else:
+        passed = False
     reason = str(parsed.get("reason") or resp.content[:200] or "Judge returned no reason.")
     step_index = parsed.get("step_index")
-    if not isinstance(step_index, int):
+    if isinstance(step_index, bool) or not isinstance(step_index, int):
         step_index = None
 
     return CheckVerdict(

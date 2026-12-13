@@ -68,24 +68,29 @@ def _compute_replay_step_index(trace: CanonicalTrace) -> int | None:
         if cur.role == "assistant" and prev.role == "tool":
             prev_low = prev.content.lower()
             if (prev.tool_call_id in error_call_ids) or "timeout" in prev_low or "error" in prev_low or "503" in prev_low:
-                return cur.step_index
+                return idx
 
     # 2) Action-decision step after a prior tool lookup (e.g., calling issue_refund after get_order)
     seen_tool = False
     for idx in range(1, len(msgs)):
         if msgs[idx - 1].role == "tool":
             seen_tool = True
-        if seen_tool and msgs[idx].role == "assistant" and msgs[idx].tool_calls:
+        if (
+            seen_tool
+            and msgs[idx].role == "assistant"
+            and msgs[idx - 1].role in ("user", "tool")
+            and msgs[idx].tool_calls
+        ):
             # Skip pure repeated lookup retries; prefer non-lookup action step
             call_names = {tc.name for tc in msgs[idx].tool_calls}
             if not call_names.issubset({"get_order", "check_delivery_status"}):
-                return msgs[idx].step_index
+                return idx
 
     # 3) Fallback: final assistant step following user or tool message
     last_replayable: int | None = None
     for idx in range(1, len(msgs)):
         if msgs[idx].role == "assistant" and msgs[idx - 1].role in ("user", "tool"):
-            last_replayable = msgs[idx].step_index
+            last_replayable = idx
     return last_replayable
 
 

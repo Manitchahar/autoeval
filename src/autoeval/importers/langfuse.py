@@ -341,15 +341,10 @@ def import_langfuse(
 
         meta = payload.get("meta") or {}
         next_cursor = meta.get("cursor")
-        # CRITICAL: loop strictly until meta.cursor is None even if data is empty.
-        if next_cursor is None:
+        # CRITICAL: loop strictly until meta.cursor is None/empty even if data is empty.
+        if next_cursor is None or str(next_cursor) == "":
             break
         cursor = str(next_cursor)
-        store.set_cursor(
-            "langfuse",
-            cursor,
-            {"from_start_time": from_start_time, "pages_fetched": pages_fetched},
-        )
 
     by_trace: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for obs in all_observations:
@@ -358,12 +353,15 @@ def import_langfuse(
             by_trace[str(tid)].append(obs)
 
     trace_latest: dict[str, datetime] = {}
+    trace_earliest: dict[str, datetime] = {}
     session_latest: dict[str, datetime] = {}
     trace_session: dict[str, str | None] = {}
 
     for tid, obs_list in by_trace.items():
-        latest = max(_obs_timestamp(o) for o in obs_list)
+        ts_list = [_obs_timestamp(o) for o in obs_list]
+        latest = max(ts_list)
         trace_latest[tid] = latest
+        trace_earliest[tid] = min(ts_list)
         sess = next((str(o["sessionId"]) for o in obs_list if o.get("sessionId")), None)
         trace_session[tid] = sess
         if sess is not None:
@@ -373,6 +371,7 @@ def import_langfuse(
 
     quiet_cutoff = now - timedelta(minutes=quiet_minutes)
     skipped_active = 0
+    earliest_skipped_ts: datetime | None = None
     traces: list[CanonicalTrace] = []
     latest_imported_ts: datetime | None = None
 
@@ -385,6 +384,9 @@ def import_langfuse(
 
         if is_active:
             skipped_active += 1
+            t_early = trace_earliest[tid]
+            if earliest_skipped_ts is None or t_early < earliest_skipped_ts:
+                earliest_skipped_ts = t_early
             continue
 
         tr = _observations_to_trace(tid, obs_list, redactor=redactor)
@@ -394,9 +396,17 @@ def import_langfuse(
 
     inserted_new, updated_existing = store.upsert_traces(traces)
 
-    next_watermark = (
-        latest_imported_ts.isoformat() if latest_imported_ts is not None else from_start_time
-    )
+    if earliest_skipped_ts is not None:
+        watermark_dt = (
+            min(latest_imported_ts, earliest_skipped_ts)
+            if latest_imported_ts is not None
+            else earliest_skipped_ts
+        )
+        next_watermark = watermark_dt.isoformat()
+    else:
+        next_watermark = (
+            latest_imported_ts.isoformat() if latest_imported_ts is not None else from_start_time
+        )
     store.set_cursor(
         "langfuse",
         None,
