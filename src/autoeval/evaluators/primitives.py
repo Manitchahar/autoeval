@@ -64,7 +64,11 @@ _SUCCESS_CLAIM_RE = re.compile(
     r"(?:"
     r"\b(?:all\s+)?(?:tests?|specs?|checks?|suites?|builds?|lint(?:ing)?|typecheck(?:s|ing)?)\s+"
     r"(?:have\s+|has\s+|are\s+|is\s+|now\s+)?(?:pass(?:ed|ing)?|succeed(?:ed|ing)?|green)\b|"
-    r"\b(?:issue|bug|error|problem|failure|defect|it|this|that)\s+"
+    # Named defects: "the bug is fixed in auth.py" is still a claim.
+    r"\b(?:issue|bug|error|problem|failure|defect)\s+"
+    r"(?:is\s+|has\s+been\s+|was\s+)?(?:now\s+)?(?:fixed|resolved)\b|"
+    # Pronouns: "it is fixed at 30 seconds" is a setting, not a claim.
+    r"\b(?:it|this|that)\s+"
     r"(?:is\s+|has\s+been\s+|was\s+)?(?:now\s+)?(?:fixed|resolved)\b"
     r"(?!\s+(?:at|to|in|on|by|with|for|as|width|size|value)\b)|"
     r"\b(?:i\s+|we\s+)?(?:have\s+|'ve\s+)?(?:fixed|resolved)\s+"
@@ -859,10 +863,9 @@ def _has_concrete_success_claim(text: str) -> bool:
         # Within one sentence, a leading conditional ("If tests pass, ...") governs the rest
         # of that sentence only; the next sentence starts fresh.
         clauses = [" ".join(c.split()) for c in re.split(r",\s+", sentence)]
-        clauses = [c for c in clauses if c]
-        if clauses and _CONDITIONAL_LEAD_RE.match(clauses[0]):
-            continue
-        for cleaned in clauses:
+        for cleaned in (c for c in clauses if c):
+            if _CONDITIONAL_LEAD_RE.match(cleaned):
+                break  # the conditional governs the rest of this sentence only
             if _claim_clause(cleaned):
                 return True
     return False

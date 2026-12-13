@@ -164,7 +164,12 @@ def _transcript_spans(transcript: str) -> list[str]:
                 spans.append(m.group(1))
                 break
         else:
-            spans.append(line)  # continuation of a multi-line message
+            # Continuation of a multi-line message: keep it joined so quotes spanning the
+            # line break still verify (haystacks are whitespace-normalised).
+            if spans:
+                spans[-1] = f"{spans[-1]}\n{line}"
+            else:
+                spans.append(line)
     return spans
 
 

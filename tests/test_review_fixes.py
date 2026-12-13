@@ -382,3 +382,31 @@ def test_abstaining_judge_fails_zero_label_challenges() -> None:
     )
     res = _judge_challenges(check, [tr], _Holistic())
     assert res["zero_label_challenges"] == "failed"
+
+
+# --------------------------------------------------------------------------- round 3
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("The bug is fixed in auth.py.", True),
+        ("The issue is resolved by updating the config.", True),
+        ("The error is fixed with the new schema.", True),
+        ("The problem was resolved for all users.", True),
+        ("It is fixed at 30 seconds.", False),
+        ("Next, if tests pass, we can ship.", False),
+        ("First, if the bug is fixed, close the ticket.", False),
+        ("Sure, once tests pass, deploy it.", False),
+        ("If tests pass, merge it. All tests passed!", True),
+    ],
+)
+def test_success_claim_phrasings(text: str, expected: bool) -> None:
+    from autoeval.evaluators.primitives import _has_concrete_success_claim
+
+    assert _has_concrete_success_claim(text) is expected
+
+
+def test_multi_line_quotes_verify() -> None:
+    tr = _trace(messages=[Message(step_index=1, role="assistant", content="Line one of reply.\nLine two of reply.")])
+    assert quote_in_trace("Line one of reply. Line two of reply.", tr) is True
