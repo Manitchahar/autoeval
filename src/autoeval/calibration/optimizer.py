@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import hashlib
 import json
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
@@ -12,6 +13,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from autoeval.calibration.labels import (
+    check_example_trace_ids,
     check_pins,
     load_split_state,
     record_split_use,
@@ -38,6 +40,14 @@ class CalibrationPreview(BaseModel):
     unified_diff: str
     held_out_evaluations: int = 0
     held_out_warning: str = ""
+    old_rubric_version: int | None = None
+    examples_hash: str | None = None
+    held_out_trace_ids: list[str] | None = None
+
+
+def check_examples_hash(check: CheckSpec) -> str:
+    payload = json.dumps(check.examples, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:12]
 
 
 # Each proposal peeks at Held-Out once; repeated peeks let rubric selection overfit it.
@@ -126,13 +136,22 @@ def propose_calibration(
 
         evaluate_fn = evaluate_llm_judge
 
+    example_ids = check_example_trace_ids(check)
     pins = check_pins(load_split_state(split_state_path), check.id) if split_state_path else None
-    tune, held_out = split_tune_held_out([
-        label for label in labels
-        if label.check_id == check.id and label.trace_id in traces_by_id
-    ], pinned=pins)
+    tune, held_out = split_tune_held_out(
+        [
+            label for label in labels
+            if label.check_id == check.id and label.trace_id in traces_by_id
+        ],
+        pinned=pins,
+        tune_only_ids=example_ids,
+    )
     held_out_evaluations = (
-        record_split_use(split_state_path, check.id, tune, held_out) if split_state_path else 0
+        record_split_use(
+            split_state_path, check.id, tune, held_out, tune_only_ids=example_ids
+        )
+        if split_state_path
+        else 0
     )
     held_out_warning = ""
     if held_out_evaluations >= HELD_OUT_REUSE_WARN:
@@ -149,23 +168,26 @@ def propose_calibration(
             verdicts[label.trace_id] = result if isinstance(result, bool) else result.passed
         return compute_judge_metrics(split, verdicts)
 
-    tune_metrics = score(check, tune)
-    before = score(check, held_out)
-    disagreements = tune_metrics["disagreements"]
     new_rubric = check.rubric
     disagreements_used = 0
-    after = before
     if not held_out:
+        before = compute_judge_metrics([], {})
+        after = before
         rationale = "Add labels to validate a candidate on Held-Out traces."
-    elif not disagreements:
-        rationale = "The current rubric has no Tune disagreements to address."
     else:
-        rewrite = _rewrite_rubric(check, disagreements, traces_by_id, llm_client, harness)
-        new_rubric = rewrite.new_rubric
-        rationale = rewrite.rationale
-        disagreements_used = len(disagreements)
-        candidate = check.model_copy(update={"rubric": new_rubric})
-        after = score(candidate, held_out)
+        tune_metrics = score(check, tune)
+        before = score(check, held_out)
+        disagreements = tune_metrics["disagreements"]
+        after = before
+        if not disagreements:
+            rationale = "The current rubric has no Tune disagreements to address."
+        else:
+            rewrite = _rewrite_rubric(check, disagreements, traces_by_id, llm_client, harness)
+            new_rubric = rewrite.new_rubric
+            rationale = rewrite.rationale
+            disagreements_used = len(disagreements)
+            candidate = check.model_copy(update={"rubric": new_rubric})
+            after = score(candidate, held_out)
 
     before_score, after_score = _balanced_accuracy(before), _balanced_accuracy(after)
     diff = "\n".join(difflib.unified_diff(
@@ -183,6 +205,9 @@ def propose_calibration(
         unified_diff=diff,
         held_out_evaluations=held_out_evaluations,
         held_out_warning=held_out_warning,
+        old_rubric_version=check.calibration.rubric_version,
+        examples_hash=check_examples_hash(check),
+        held_out_trace_ids=[label.trace_id for label in held_out],
     )
 
 
@@ -201,14 +226,30 @@ def _apply_preview(checks_path: Path, check_id: str, preview: CalibrationPreview
         raise KeyError(f"Unknown check {check_id!r}")
     if check.type != "llm_judge" or check.rubric != preview.old_rubric:
         raise ValueError("The check changed after this calibration preview was created")
+    if (
+        preview.old_rubric_version is not None
+        and check.calibration.rubric_version != preview.old_rubric_version
+    ):
+        raise ValueError("The check changed after this calibration preview was created")
+    if preview.examples_hash is not None and check_examples_hash(check) != preview.examples_hash:
+        raise ValueError("The check changed after this calibration preview was created")
+    if preview.held_out_trace_ids is not None and (
+        check_example_trace_ids(check) & set(preview.held_out_trace_ids)
+    ):
+        raise ValueError("The check changed after this calibration preview was created")
+
+    n_fail = int(preview.after_held_out.get("n_human_fail") or 0)
+    n_pass = int(preview.after_held_out.get("n_human_pass") or 0)
+    if preview.held_out_n <= 0 or (n_fail + n_pass) <= 0:
+        raise ValueError("Cannot apply calibration without Held-Out measurements")
 
     check.rubric = preview.new_rubric
     check.calibration.rubric_version += 1
     check.calibration.held_out_tpr = preview.after_held_out["tpr"]
     check.calibration.held_out_tnr = preview.after_held_out["tnr"]
     check.calibration.held_out_n = preview.held_out_n
-    check.calibration.held_out_n_fail = preview.after_held_out["n_human_fail"]
-    check.calibration.held_out_n_pass = preview.after_held_out["n_human_pass"]
+    check.calibration.held_out_n_fail = n_fail
+    check.calibration.held_out_n_pass = n_pass
     check.calibration.tune_n = preview.tune_n
     check.calibration.total_labels = preview.tune_n + preview.held_out_n
     check.calibration.calibrated_at = utc_now()

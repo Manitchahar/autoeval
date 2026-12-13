@@ -1,5 +1,5 @@
-from pathlib import Path
 import shutil
+from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
@@ -8,17 +8,34 @@ from autoeval import suite_lock
 from autoeval.cli import app
 from autoeval.generator.checks import save_checks
 from autoeval.generator.dataset import save_regression_set
-from autoeval.models import CanonicalTrace, CheckSpec, ChecksFile, Message, RegressionCase, RegressionSet, TraceLineage
+from autoeval.models import (
+    CanonicalTrace,
+    ChecksFile,
+    CheckSpec,
+    Message,
+    RegressionCase,
+    RegressionSet,
+    TraceLineage,
+)
 from autoeval.store import AutoEvalStore
 
 
 def _create(root):
     check = CheckSpec(id="answer", name="Answered", type="regex", params={"pattern": "ok"})
     save_checks(ChecksFile(checks=[check]), root / "checks.yaml")
-    traces = [CanonicalTrace(trace_id=t, lineage=TraceLineage(external_trace_id=t),
-              messages=[Message(role="assistant", content="ok")]) for t in ("one", "two")]
-    reg = RegressionSet(cases=[RegressionCase(trace_id=t.trace_id, case_id=t.trace_id, bucket="happy")
-                               for t in traces])
+    traces = [
+        CanonicalTrace(
+            trace_id=t,
+            lineage=TraceLineage(external_trace_id=t),
+            messages=[Message(role="assistant", content="ok")],
+        )
+        for t in ("one", "two")
+    ]
+    reg = RegressionSet(
+        cases=[
+            RegressionCase(trace_id=t.trace_id, case_id=t.trace_id, bucket="happy") for t in traces
+        ]
+    )
     save_regression_set(reg, root / "regression_set.json")
     AutoEvalStore(root=root).upsert_traces(traces)
     suite_lock.write_lock(root)

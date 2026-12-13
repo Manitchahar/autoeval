@@ -7,6 +7,7 @@ import os
 import random
 import threading
 from collections import defaultdict
+from collections.abc import Collection
 from datetime import UTC
 from pathlib import Path
 from typing import Any
@@ -99,23 +100,42 @@ def check_pins(state: dict[str, Any], check_id: str) -> dict[str, str]:
     return dict(state.get(check_id, {}).get("assignments", {}))
 
 
+def check_example_trace_ids(check: Any) -> set[str]:
+    """Return trace IDs embedded in ``check.examples`` as judge training evidence."""
+    ids: set[str] = set()
+    for example in getattr(check, "examples", None) or ():
+        if isinstance(example, dict):
+            trace_id = example.get("trace_id")
+            if isinstance(trace_id, str) and trace_id.strip():
+                ids.add(trace_id.strip())
+    return ids
+
+
 def record_split_use(
     path: Path,
     check_id: str,
     tune: list[HumanLabel],
     held_out: list[HumanLabel],
+    *,
+    tune_only_ids: Collection[str] | None = None,
 ) -> int:
     """Pin every trace this calibration used and count Held-Out evaluations.
 
     Returns how many times this check's Held-Out split has now been evaluated.
     """
+    forced_tune = {tid.strip() for tid in (tune_only_ids or ()) if isinstance(tid, str) and tid.strip()}
     with _SPLIT_STATE_LOCK:
         state = load_split_state(path)
         entry = state.setdefault(check_id, {"assignments": {}, "held_out_evaluations": 0})
         assignments = entry.setdefault("assignments", {})
-        for split_name, split in (("tune", tune), ("held_out", held_out)):
-            for label in split:
-                assignments.setdefault(label.trace_id, split_name)
+        for label in tune:
+            # Tune is a one-way sink: training evidence can never cross into Held-Out.
+            assignments[label.trace_id] = "tune"
+        for tid in forced_tune:
+            assignments[tid] = "tune"
+        for label in held_out:
+            if label.trace_id not in forced_tune:
+                assignments.setdefault(label.trace_id, "held_out")
         if held_out:
             entry["held_out_evaluations"] = int(entry.get("held_out_evaluations", 0)) + 1
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -133,17 +153,23 @@ def split_tune_held_out(
     held_out_ratio: float = 0.5,
     seed: int = 42,
     pinned: dict[str, str] | None = None,
+    tune_only_ids: Collection[str] | None = None,
 ) -> tuple[list[HumanLabel], list[HumanLabel]]:
     """Stratify by verdict while assigning every label on a trace to one split.
 
     ``pinned`` maps trace ids to ``"tune"`` or ``"held_out"``. Pinned traces keep
     their split so new labels cannot move a trace across the Tune/Held-Out wall;
-    only unpinned traces are split, sized so the overall ratio is approached.
+    ``tune_only_ids`` (such as judge few-shot examples) are always forced into
+    ``"tune"`` even when an existing pin says ``"held_out"``.
     """
     if not 0.0 <= held_out_ratio <= 1.0:
         raise ValueError("held_out_ratio must be between 0 and 1")
-    if pinned:
-        return _split_with_pins(labels, held_out_ratio, seed, pinned)
+    effective_pins = dict(pinned or {})
+    for tid in tune_only_ids or ():
+        if isinstance(tid, str) and tid.strip():
+            effective_pins[tid.strip()] = "tune"
+    if effective_pins:
+        return _split_with_pins(labels, held_out_ratio, seed, effective_pins)
     return _split_unpinned(labels, held_out_ratio, seed)
 
 
@@ -165,7 +191,12 @@ def _split_with_pins(
 
     tune = [label for label in scored if label.trace_id in pinned_tune] + free_tune
     held_out = [label for label in scored if label.trace_id in pinned_held] + free_held
-    order = {label.label_id: i for i, label in enumerate(sorted(scored, key=lambda lb: lb.trace_id))}
+    order = {
+        label.label_id: i
+        for i, label in enumerate(
+            sorted(scored, key=lambda lb: (lb.trace_id, lb.check_id, lb.label_id))
+        )
+    }
     return (
         sorted(tune, key=lambda lb: order[lb.label_id]),
         sorted(held_out, key=lambda lb: order[lb.label_id]),
