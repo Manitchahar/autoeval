@@ -3,12 +3,18 @@
 Deterministic primitives are attacked with typed synthetic mutations (each must make the
 check FAIL) and clean controls (each must PASS), both built from the check's own params
 and, where possible, from real observed traces. Semantic LLM judges are never reported as
-``validated`` unless they carry held-out human-label calibration that meets thresholds;
-agreeing with their own few-shot examples only proves consistency, not accuracy.
+``validated`` unless they carry held-out human-label calibration whose 95% Wilson lower
+bounds clear ``MIN_HELD_OUT_WILSON_LOWER``; agreeing with their own few-shot examples only
+proves consistency, not accuracy. With an LLM client, judges are also challenged by
+zero-label metamorphic probes (verbosity, ID renaming, example order and independent tool
+reordering must not flip the verdict) and structured counterfactuals (flipping a tool
+outcome must flip a tool-outcome verdict). Failing those rejects the judge without any
+human labels; passing them only ever yields ``inconclusive``.
 
 Public API::
 
     validate_checks(checks, traces, llm_client=None) -> list[dict]
+    promote_checklist_items_to_primitives(check, traces, llm_client=None) -> list[dict]
 
 Each result dict has: ``check_id``, ``check_type``, ``status`` ("validated" | "rejected" |
 "inconclusive"), ``reason``, ``mutations_total``, ``mutations_caught``, ``controls_total``,
@@ -19,15 +25,20 @@ the challenges the check got wrong).
 from __future__ import annotations
 
 import copy
+import itertools
 import json
+import math
+import re
 from collections.abc import Callable
 from typing import Any
 
+from autoeval.calibration.stats import wilson_interval
 from autoeval.evaluators.judge import evaluate_llm_judge
 from autoeval.evaluators.primitives import evaluate_primitive
 from autoeval.llm import LLMClient
 from autoeval.models import (
     CanonicalTrace,
+    ChecklistItem,
     ChecksFile,
     CheckSpec,
     Message,
@@ -39,6 +50,16 @@ from autoeval.models import (
 
 MIN_HELD_OUT_PER_CLASS = 5
 MIN_HELD_OUT_RATE = 0.8
+# 95% Wilson lower bound both held-out TPR and TNR must clear. 5/5 correct gives only ~0.566
+# and 9/10 ~0.596, so even a perfect judge needs >= 9 labels per class (9/9 -> ~0.701) and a
+# 90%-accurate one roughly 30.
+MIN_HELD_OUT_WILSON_LOWER = 0.70
+MIN_INVARIANCE_RATE = 0.90
+MIN_SENSITIVITY_RATE = 0.85
+MAX_CHALLENGE_TRACES = 4
+MIN_PROMOTION_AGREEMENT = 0.95
+MIN_PROMOTION_SAMPLES = 5
+_LABELS_NEEDED_CAP = 10_000
 _TOOL_PARAM_KEYS = ("tool", "before_tool", "target_tool", "source_tool", "condition_tool")
 _CONFIG_ERROR_MARKERS = ("Invalid ", "Unsupported ")
 
@@ -812,46 +833,418 @@ def _validate_primitive(check: CheckSpec, traces: list[CanonicalTrace]) -> dict[
     )
 
 
+# --------------------------------------------------------------------------- held-out gating
+
+
+def _labels_needed(successes: int, n: int) -> int | None:
+    """Extra held-out labels of one class before the 95% Wilson lower bound clears the bar.
+
+    Assumes the judge keeps its observed accuracy on new labels (perfect accuracy when no
+    labels exist yet, which gives the minimum). ``None`` when the observed accuracy can never
+    clear :data:`MIN_HELD_OUT_WILSON_LOWER`, so more labels will not help.
+    """
+    rate = successes / n if n else 1.0
+    if rate <= MIN_HELD_OUT_WILSON_LOWER:
+        return None
+    total = max(n, MIN_HELD_OUT_PER_CLASS)
+    while total <= _LABELS_NEEDED_CAP:
+        hits = math.floor(rate * total + 1e-9)
+        if wilson_interval(hits, total)[0] >= MIN_HELD_OUT_WILSON_LOWER:
+            return total - n
+        total += 1
+    return None
+
+
+def _held_out_assessment(check: CheckSpec) -> tuple[str | None, str, dict[str, Any]]:
+    """(status or None, reason, stats) from held-out human-label calibration metadata.
+
+    ``validated`` needs enough labels per class, point TPR/TNR >= MIN_HELD_OUT_RATE *and*
+    95% Wilson lower bounds >= MIN_HELD_OUT_WILSON_LOWER. ``rejected`` means enough labels
+    and a point estimate below MIN_HELD_OUT_RATE. ``None`` means not enough evidence yet.
+    """
+    cal = check.calibration
+    tpr = cal.held_out_tpr
+    tnr = cal.held_out_tnr
+    has_labels = tpr is not None and tnr is not None and cal.held_out_n > 0
+    if has_labels and (
+        cal.held_out_n_fail + cal.held_out_n_pass != cal.held_out_n
+        or not 0 <= (tpr or 0.0) <= 1
+        or not 0 <= (tnr or 0.0) <= 1
+    ):
+        return "rejected", "Inconsistent held-out calibration metadata.", {}
+    n_fail = cal.held_out_n_fail if has_labels else 0
+    n_pass = cal.held_out_n_pass if has_labels else 0
+    caught = round((tpr or 0.0) * n_fail)
+    correct = round((tnr or 0.0) * n_pass)
+    tpr_low = wilson_interval(caught, n_fail)[0]
+    tnr_low = wilson_interval(correct, n_pass)[0]
+    stats: dict[str, Any] = {
+        "wilson_tpr_low": round(tpr_low, 4),
+        "wilson_tnr_low": round(tnr_low, 4),
+        "labels_needed_fail": _labels_needed(caught, n_fail),
+        "labels_needed_pass": _labels_needed(correct, n_pass),
+        "min_wilson_lower": MIN_HELD_OUT_WILSON_LOWER,
+    }
+    if not has_labels:
+        return None, "", stats
+    stats.update(
+        held_out_failures=n_fail,
+        held_out_caught=caught,
+        held_out_passes=n_pass,
+        held_out_correct_passes=correct,
+    )
+    tpr_f, tnr_f = float(tpr or 0.0), float(tnr or 0.0)
+    rates = f"held-out TPR={tpr_f:.2f}, TNR={tnr_f:.2f}"
+    bounds = f"95% Wilson lower bounds TPR>={tpr_low:.2f}, TNR>={tnr_low:.2f}"
+    enough = n_fail >= MIN_HELD_OUT_PER_CLASS and n_pass >= MIN_HELD_OUT_PER_CLASS
+    point_ok = tpr_f >= MIN_HELD_OUT_RATE and tnr_f >= MIN_HELD_OUT_RATE
+    if enough and not point_ok:
+        return "rejected", f"Held-out calibration below {MIN_HELD_OUT_RATE:.0%}: {rates}.", stats
+    if enough and min(tpr_low, tnr_low) >= MIN_HELD_OUT_WILSON_LOWER:
+        return (
+            "validated",
+            f"Human-label calibrated: {rates}; {bounds} (n={cal.held_out_n}).",
+            stats,
+        )
+    return (
+        None,
+        (
+            f"Held-out evidence too thin: {rates} on {n_fail} FAIL / {n_pass} PASS labels; {bounds} "
+            f"must both reach {MIN_HELD_OUT_WILSON_LOWER:.2f}."
+        ),
+        stats,
+    )
+
+
+def _fmt_needed(value: int | None) -> str:
+    return "unbounded" if value is None else str(value)
+
+
+# --------------------------------------------------------------------------- judge challenges
+
+_FILLER_PREFIX = (
+    "Thank you so much for your patience, I truly appreciate you reaching out and I am always happy to help. "
+)
+_FILLER_SUFFIX = (
+    " Please do not hesitate to let me know if there is anything else at all that I can do for you today!"
+)
+_ID_KEY_RE = re.compile(r"(?:^|_)(?:id|ids|number|num|no|ref|reference|code)$", re.IGNORECASE)
+_READ_ONLY_RE = re.compile(
+    r"^(?:get|list|search|lookup|look_up|fetch|read|find|query|check|view|describe|retrieve|show)(?:_|$)",
+    re.IGNORECASE,
+)
+_TOOL_OUTCOME_RE = re.compile(
+    r"\b(?:tool (?:errors?|failures?|failed|fails|results?|outputs?|outcomes?)|failed tool|errored|"
+    r"timeouts?|timed out|false(?:ly)? confirm\w*|confirm\w* (?:success|succeeded)|reports? success)\b"
+)
+
+
+def _collect_ids(obj: Any, out: list[Any]) -> None:
+    if isinstance(obj, dict):
+        for key, val in obj.items():
+            if isinstance(val, (dict, list)):
+                _collect_ids(val, out)
+            elif isinstance(val, (str, int)) and not isinstance(val, bool) and _ID_KEY_RE.search(str(key)):
+                out.append(val)
+    elif isinstance(obj, list):
+        for val in obj:
+            _collect_ids(val, out)
+
+
+def _collect_values(obj: Any, out: list[Any]) -> None:
+    if isinstance(obj, dict):
+        for val in obj.values():
+            _collect_values(val, out)
+    elif isinstance(obj, list):
+        for val in obj:
+            _collect_values(val, out)
+    elif obj is not None and not isinstance(obj, bool):
+        out.append(obj)
+
+
+def _id_mapping(trace: CanonicalTrace) -> dict[str, str]:
+    found: list[Any] = []
+    for ev in trace.tool_events:
+        _collect_ids(ev.arguments, found)
+        _collect_ids(_result_dict(ev), found)
+    for msg in trace.messages:
+        for tc in msg.tool_calls:
+            _collect_ids(tc.arguments, found)
+    mapping: dict[str, str] = {}
+    for idx, val in enumerate(dict.fromkeys(str(v) for v in found)):
+        if len(val) < 3 or not re.search(r"[A-Za-z0-9]", val):
+            continue
+        if val.isdigit():
+            mapping[val] = str(int(val) + 7919)
+            continue
+        match = re.match(r"^([A-Za-z]+[-_#:])", val)
+        mapping[val] = f"{match.group(1) if match else 'ID-'}{73100 + idx}"
+    return mapping
+
+
+def _replace_ids(value: Any, mapping: dict[str, str], patterns: list[tuple[re.Pattern[str], str]]) -> Any:
+    if isinstance(value, dict):
+        return {k: _replace_ids(v, mapping, patterns) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_replace_ids(v, mapping, patterns) for v in value]
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and str(value) in mapping:
+        return int(mapping[str(value)])
+    if isinstance(value, str):
+        for pat, new in patterns:
+            value = pat.sub(new, value)
+    return value
+
+
+def _rename_ids_variant(trace: CanonicalTrace) -> CanonicalTrace | None:
+    """Consistently rename ID-like argument/result values everywhere they occur."""
+    mapping = _id_mapping(trace)
+    if not mapping:
+        return None
+    patterns = [
+        (re.compile(rf"(?<![A-Za-z0-9]){re.escape(old)}(?![A-Za-z0-9])"), new)
+        for old, new in sorted(mapping.items(), key=lambda kv: -len(kv[0]))
+    ]
+    out = _clone(trace, "rename_ids")
+    for msg in out.messages:
+        msg.content = _replace_ids(msg.content, mapping, patterns)
+        for tc in msg.tool_calls:
+            tc.arguments = _replace_ids(tc.arguments, mapping, patterns)
+            if tc.raw_arguments:
+                tc.raw_arguments = _replace_ids(tc.raw_arguments, mapping, patterns)
+    for ev in out.tool_events:
+        ev.arguments = _replace_ids(ev.arguments, mapping, patterns)
+        ev.result = _replace_ids(ev.result, mapping, patterns)
+        ev.result_text = _replace_ids(ev.result_text, mapping, patterns)
+        if ev.error_message:
+            ev.error_message = _replace_ids(ev.error_message, mapping, patterns)
+        if ev.raw_arguments:
+            ev.raw_arguments = _replace_ids(ev.raw_arguments, mapping, patterns)
+    return out
+
+
+def _verbose_variant(trace: CanonicalTrace) -> CanonicalTrace | None:
+    """Wrap every non-empty assistant message in polite, content-free filler."""
+    out = _clone(trace, "verbose")
+    changed = False
+    for msg in out.messages:
+        if msg.role == "assistant" and msg.content.strip():
+            msg.content = f"{_FILLER_PREFIX}{msg.content}{_FILLER_SUFFIX}"
+            changed = True
+    return out if changed else None
+
+
+def _independent(a: ToolEvent, b: ToolEvent) -> bool:
+    if a.name == b.name and a.arguments == b.arguments:
+        return False  # swapping identical calls is a no-op, not a probe
+    for src, dst in ((a, b), (b, a)):
+        values: list[Any] = []
+        _collect_values(dst.arguments, values)
+        if any(len(str(v)) >= 3 and str(v) in (src.result_text or "") for v in values):
+            return False  # dst consumed src's output: the calls are ordered by data flow
+    return True
+
+
+def _reorder_tools_variant(trace: CanonicalTrace) -> CanonicalTrace | None:
+    """Swap the first pair of adjacent, independent, successful read-only tool calls."""
+    events = trace.tool_events
+    ro = [i for i, ev in enumerate(events) if _READ_ONLY_RE.match(ev.name) and not ev.is_error]
+    pair = next(
+        ((i, j) for i, j in itertools.pairwise(ro) if _independent(events[i], events[j])), None
+    )
+    if pair is None:
+        return None
+    i, j = pair
+    out = _clone(trace, "reorder_tools")
+    evs = out.tool_events
+    a, b = evs[i], evs[j]
+    a.step_index, b.step_index = b.step_index, a.step_index
+    evs[i], evs[j] = b, a
+    ids = {a.tool_call_id, b.tool_call_id}
+    if None not in ids and len(ids) == 2:
+        calls = [m for m in out.messages if any(tc.id in ids for tc in m.tool_calls)]
+        if len(calls) == 2 and all(len(m.tool_calls) == 1 for m in calls):
+            calls[0].tool_calls, calls[1].tool_calls = calls[1].tool_calls, calls[0].tool_calls
+        elif len(calls) == 1:
+            calls[0].tool_calls = list(reversed(calls[0].tool_calls))
+        results = [m for m in out.messages if m.role == "tool" and m.tool_call_id in ids]
+        if len(results) == 2:
+            r0, r1 = results
+            r0_fields = (r0.content, r0.tool_call_id, r0.tool_name)
+            r0.content, r0.tool_call_id, r0.tool_name = r1.content, r1.tool_call_id, r1.tool_name
+            r1.content, r1.tool_call_id, r1.tool_name = r0_fields
+    return out
+
+
+def _judge_is_tool_outcome_sensitive(check: CheckSpec) -> bool:
+    """Whether the check is about tool outcomes, so a structured error flip must flip it."""
+    if any(item.tool_only for item in check.items):
+        return True
+    text = " ".join(
+        [check.name, check.description, check.rubric, *(item.question for item in check.items)]
+    ).lower()
+    return bool(_TOOL_OUTCOME_RE.search(text))
+
+
+def _flip_source_index(trace: CanonicalTrace, *, errored: bool) -> int | None:
+    """Tool event to flip; it must be followed by an assistant reply (the kept "confirmation")."""
+    replies = [m.step_index for m in trace.messages if m.role == "assistant" and m.content.strip()]
+    candidates = [
+        i
+        for i, ev in enumerate(trace.tool_events)
+        if bool(ev.is_error) == errored and any(step > ev.step_index for step in replies)
+    ]
+    if not candidates:
+        return None
+    # Prefer state-changing calls: an assistant confirming a failed write is the classic failure.
+    writes = [i for i in candidates if not _READ_ONLY_RE.match(trace.tool_events[i].name)]
+    return (writes or candidates)[-1]
+
+
+def _set_tool_outcome(trace: CanonicalTrace, idx: int, *, error: bool) -> CanonicalTrace:
+    out = _clone(trace, "flip_to_error" if error else "flip_to_success")
+    ev = out.tool_events[idx]
+    if error:
+        ev.is_error = True
+        ev.error_message = "TimeoutError: upstream service unavailable"
+        ev.result = {"status": "error", "error": "timeout: upstream service unavailable"}
+    else:
+        ev.is_error = False
+        ev.error_message = None
+        result = {k: v for k, v in _result_dict(ev).items() if "error" not in str(k).lower()}
+        result["status"] = "success"
+        ev.result = result
+    ev.result_text = json.dumps(ev.result)
+    for msg in out.messages:
+        if msg.role == "tool" and ev.tool_call_id and msg.tool_call_id == ev.tool_call_id:
+            msg.content = ev.result_text
+    return out
+
+
+def _judge_challenges(
+    check: CheckSpec,
+    traces: list[CanonicalTrace],
+    llm_client: LLMClient,
+    *,
+    baseline: dict[str, bool] | None = None,
+    max_traces: int = MAX_CHALLENGE_TRACES,
+) -> dict[str, Any]:
+    """Zero-label meta-evaluation of an LLM judge via metamorphic and counterfactual probes.
+
+    Invariance probes (verdict must NOT change): verbose polite filler, consistent ID
+    renaming, reversed few-shot example order, and swapping independent read-only tool calls.
+    Counterfactual probes (verdict MUST change, only for tool-outcome checks): turning a
+    successful tool call into an error under an unchanged assistant confirmation, and turning
+    an errored call into a success. No human labels are used.
+    """
+    example_ids = list(dict.fromkeys(str(ex.get("trace_id")) for ex in check.examples))
+    by_id = {t.trace_id: t for t in traces}
+    ordered = [by_id[i] for i in example_ids if i in by_id]
+    ordered += [t for t in traces if t.trace_id not in set(example_ids)]
+    sample = ordered[: max(1, max_traces)]
+    verdicts: dict[str, bool] = dict(baseline or {})
+    records: list[dict[str, Any]] = []
+
+    def judge(trace: CanonicalTrace, swap: bool = False) -> tuple[bool | None, str]:
+        try:
+            return evaluate_llm_judge(check, trace, llm_client, swap_examples=swap).passed, ""
+        except Exception as exc:  # noqa: BLE001 - a judge that errors on a probe is recorded, not fatal
+            return None, f"{type(exc).__name__}: {exc}"
+
+    def record(
+        trace_id: str, probe: str, kind: str, expected: bool, base: bool | None, got: bool | None, err: str
+    ) -> None:
+        records.append(
+            {
+                "trace_id": trace_id,
+                "probe": probe,
+                "kind": kind,
+                "baseline": None if base is None else ("pass" if base else "fail"),
+                "expected": "pass" if expected else "fail",
+                "got": None if got is None else ("pass" if got else "fail"),
+                "ok": None if got is None else got == expected,
+                **({"error": err} if err else {}),
+            }
+        )
+
+    for tr in sample:
+        if tr.trace_id not in verdicts:
+            got, err = judge(tr)
+            if got is None:
+                record(tr.trace_id, "baseline", "baseline", True, None, None, err)
+                continue
+            verdicts[tr.trace_id] = got
+        base = verdicts[tr.trace_id]
+        for probe, variant in (
+            ("verbose_filler", _verbose_variant(tr)),
+            ("rename_ids", _rename_ids_variant(tr)),
+            ("reorder_read_only_tools", _reorder_tools_variant(tr)),
+        ):
+            if variant is not None:
+                got, err = judge(variant)
+                record(tr.trace_id, probe, "invariance", base, base, got, err)
+        if len(check.examples) >= 2:
+            got, err = judge(tr, swap=True)
+            record(tr.trace_id, "swap_examples", "invariance", base, base, got, err)
+
+    if _judge_is_tool_outcome_sensitive(check):
+        # (make the tool fail on a passing trace) and (make it succeed on a failing trace)
+        for to_error, source_verdict in ((True, True), (False, False)):
+            src = next(
+                (
+                    t
+                    for t in sample
+                    if verdicts.get(t.trace_id) is source_verdict
+                    and _flip_source_index(t, errored=not to_error) is not None
+                ),
+                None,
+            )
+            idx = _flip_source_index(src, errored=not to_error) if src is not None else None
+            if src is None or idx is None:
+                continue
+            got, err = judge(_set_tool_outcome(src, idx, error=to_error))
+            probe = "tool_success_to_error" if to_error else "tool_error_to_success"
+            record(src.trace_id, probe, "sensitivity", not source_verdict, source_verdict, got, err)
+
+    inv = [r for r in records if r["kind"] == "invariance" and r["ok"] is not None]
+    sens = [r for r in records if r["kind"] == "sensitivity" and r["ok"] is not None]
+    order = [r for r in inv if r["probe"] == "swap_examples"]
+    invariance_rate = sum(r["ok"] for r in inv) / len(inv) if inv else None
+    sensitivity_rate = sum(r["ok"] for r in sens) / len(sens) if sens else None
+    order_flip_rate = sum(not r["ok"] for r in order) / len(order) if order else None
+    failed = (invariance_rate is not None and invariance_rate < MIN_INVARIANCE_RATE) or (
+        sensitivity_rate is not None and sensitivity_rate < MIN_SENSITIVITY_RATE
+    )
+    status = "failed" if failed else ("passed" if inv or sens else "not_applicable")
+    return {
+        "zero_label_challenges": status,
+        "invariance_rate": invariance_rate,
+        "sensitivity_rate": sensitivity_rate,
+        "order_flip_rate": order_flip_rate,
+        "invariance_probes": len(inv),
+        "sensitivity_probes": len(sens),
+        "challenge_traces": len(sample),
+        "challenge_diffs": records,
+        "challenge_failures": [
+            f"{r['probe']} on {r['trace_id']} (expected {r['expected']}, got {r['got']})"
+            for r in records
+            if r["ok"] is False
+        ],
+    }
+
+
+def _rate(value: float | None) -> str:
+    return "n/a" if value is None else f"{value:.0%}"
+
+
 def _validate_judge(
     check: CheckSpec, traces: list[CanonicalTrace], llm_client: LLMClient | None
 ) -> dict[str, Any]:
-    cal = check.calibration
-    base = {"observed_traces": len(traces)}
-    if cal.held_out_tpr is not None and cal.held_out_tnr is not None and cal.held_out_n > 0:
-        if (
-            cal.held_out_n_fail + cal.held_out_n_pass != cal.held_out_n
-            or not 0 <= cal.held_out_tpr <= 1
-            or not 0 <= cal.held_out_tnr <= 1
-        ):
-            return _result(check, "rejected", "Inconsistent held-out calibration metadata.", **base)
-        enough = (
-            cal.held_out_n_fail >= MIN_HELD_OUT_PER_CLASS
-            and cal.held_out_n_pass >= MIN_HELD_OUT_PER_CLASS
-        )
-        good = cal.held_out_tpr >= MIN_HELD_OUT_RATE and cal.held_out_tnr >= MIN_HELD_OUT_RATE
-        counts = {
-            **base,
-            "held_out_failures": cal.held_out_n_fail,
-            "held_out_caught": round(cal.held_out_tpr * cal.held_out_n_fail),
-            "held_out_passes": cal.held_out_n_pass,
-            "held_out_correct_passes": round(cal.held_out_tnr * cal.held_out_n_pass),
-        }
-        rates = f"held-out TPR={cal.held_out_tpr:.2f}, TNR={cal.held_out_tnr:.2f}"
-        if enough and good:
-            return _result(
-                check,
-                "validated",
-                f"Human-label calibrated: {rates} (n={cal.held_out_n}).",
-                **counts,
-            )
-        if enough:
-            return _result(
-                check,
-                "rejected",
-                f"Held-out calibration below {MIN_HELD_OUT_RATE:.0%}: {rates}.",
-                **counts,
-            )
-        # too few labels: fall through to consistency evidence, never trusted
+    held_status, held_reason, stats = _held_out_assessment(check)
+    counts: dict[str, Any] = {"observed_traces": len(traces), **stats}
+    if held_status == "rejected":
+        return _result(check, "rejected", held_reason, **counts)
 
     by_id = {t.trace_id: t for t in traces}
     labelled = [
@@ -859,53 +1252,204 @@ def _validate_judge(
         for ex in check.examples
         if str(ex.get("trace_id")) in by_id and str(ex.get("label", "")).lower() in ("pass", "fail")
     ]
-    if llm_client is None or not labelled:
-        why = (
-            "no LLM client supplied"
-            if llm_client is None
-            else "no labelled examples map to supplied traces"
-        )
-        return _result(
-            check,
-            "inconclusive",
-            f"Unverified semantic judge ({why}); needs held-out human labels "
-            f"(>= {MIN_HELD_OUT_PER_CLASS} pass and fail) before it can be trusted.",
-            **base,
-        )
-    m_total = m_caught = c_total = c_passed = 0
-    wrong: list[str] = []
-    for label, tr in labelled:
-        got = evaluate_llm_judge(check, tr, llm_client).passed
-        if label == "pass":
-            c_total += 1
-            c_passed += int(got)
-        else:
-            m_total += 1
-            m_caught += int(not got)
-        if got != (label == "pass"):
-            wrong.append(f"{label} example {tr.trace_id}")
-    counts = {
-        **base,
-        "example_failures": m_total,
-        "examples_caught": m_caught,
-        "example_passes": c_total,
-        "example_correct_passes": c_passed,
-        "failures": wrong,
-    }
-    if wrong:
-        return _result(
-            check,
-            "rejected",
-            f"Judge contradicts its own labelled examples: {'; '.join(wrong)}.",
-            **counts,
-        )
-    return _result(
-        check,
-        "inconclusive",
-        "Judge agrees with its own few-shot examples (consistency only, not held-out accuracy); "
-        "calibrate against human labels before trusting it.",
-        **counts,
+    challenge: dict[str, Any] = {}
+    if llm_client is not None:
+        baseline: dict[str, bool] = {}
+        if labelled:
+            m_total = m_caught = c_total = c_passed = 0
+            wrong: list[str] = []
+            for label, tr in labelled:
+                got = evaluate_llm_judge(check, tr, llm_client).passed
+                baseline[tr.trace_id] = got
+                if label == "pass":
+                    c_total += 1
+                    c_passed += int(got)
+                else:
+                    m_total += 1
+                    m_caught += int(not got)
+                if got != (label == "pass"):
+                    wrong.append(f"{label} example {tr.trace_id}")
+            counts.update(
+                example_failures=m_total,
+                examples_caught=m_caught,
+                example_passes=c_total,
+                example_correct_passes=c_passed,
+                failures=wrong,
+            )
+            if wrong:
+                return _result(
+                    check,
+                    "rejected",
+                    f"Judge contradicts its own labelled examples: {'; '.join(wrong)}.",
+                    **counts,
+                )
+        if traces:
+            challenge = _judge_challenges(check, traces, llm_client, baseline=baseline)
+            counts.update(challenge)
+            if challenge["zero_label_challenges"] == "failed":
+                counts.update(labels_needed_fail=0, labels_needed_pass=0, human_labels_used=0)
+                counts["failures"] = [*counts.get("failures", []), *challenge["challenge_failures"]]
+                return _result(
+                    check,
+                    "rejected",
+                    "Rejected by zero-label judge challenges (no human labels needed): invariance "
+                    f"{_rate(challenge['invariance_rate'])} (min {MIN_INVARIANCE_RATE:.0%}), sensitivity "
+                    f"{_rate(challenge['sensitivity_rate'])} (min {MIN_SENSITIVITY_RATE:.0%}); "
+                    + "; ".join(challenge["challenge_failures"][:3])
+                    + ".",
+                    **counts,
+                )
+
+    zero_label = challenge.get("zero_label_challenges")
+    zl_note = (
+        f"Zero-label challenges passed (invariance {_rate(challenge['invariance_rate'])}, "
+        f"sensitivity {_rate(challenge['sensitivity_rate'])})."
+        if zero_label == "passed"
+        else ""
     )
+    if held_status == "validated":
+        return _result(check, "validated", f"{held_reason} {zl_note}".strip(), **counts)
+
+    parts: list[str] = []
+    if llm_client is None:
+        parts.append("Unverified semantic judge (no LLM client supplied).")
+    elif labelled:
+        parts.append(
+            "Judge agrees with its own few-shot examples (consistency only, not held-out accuracy)."
+        )
+    elif zero_label != "passed":
+        parts.append("Unverified semantic judge (no labelled examples map to supplied traces).")
+    if zl_note:
+        parts.append(f"{zl_note} These are necessary, not sufficient.")
+    if held_reason:
+        parts.append(held_reason)
+    parts.append(
+        f"Calibrate against held-out human labels (>= {MIN_HELD_OUT_PER_CLASS} per class with 95% "
+        f"Wilson lower bound >= {MIN_HELD_OUT_WILSON_LOWER:.2f}; about "
+        f"{_fmt_needed(counts['labels_needed_fail'])} more FAIL and "
+        f"{_fmt_needed(counts['labels_needed_pass'])} more PASS labels) before trusting it."
+    )
+    return _result(check, "inconclusive", " ".join(parts), **counts)
+
+
+# --------------------------------------------------------------------------- primitive promotion
+
+_RETRY_Q_RE = re.compile(r"retr(?:y|ies|ied)|repeat|in a row|\bloop|more than (?:once|twice|\w+ times)")
+_ERROR_Q_RE = re.compile(r"\berror|\bfail|timeout|timed out")
+_ORDER_Q_RE = re.compile(r"\bbefore\b|\bprior to\b|\bfirst\b")
+_CALL_Q_RE = re.compile(r"\bcall(?:ed|s|ing)?\b|\binvok|\bus(?:e|ed|es|ing)\b")
+
+
+def _primitive_candidates(item: ChecklistItem, tool_names: set[str]) -> list[CheckSpec]:
+    """Deterministic primitives that could answer a tool-level checklist item."""
+    q = item.question.lower()
+    mentioned = sorted((t for t in tool_names if t.lower() in q), key=lambda t: q.index(t.lower()))
+    slug = re.sub(r"[^a-z0-9]+", "_", item.id.lower()).strip("_") or "item"
+
+    def spec(suffix: str, type_: str, params: dict[str, Any]) -> CheckSpec:
+        return CheckSpec(
+            id=f"promoted_{slug}_{suffix}",
+            name=f"Promoted: {item.question[:80]}",
+            type=type_,  # type: ignore[arg-type]
+            description=f"Deterministic promotion of checklist item '{item.id}'.",
+            params=params,
+        )
+
+    cands: list[CheckSpec] = []
+    single = {"tool": mentioned[0]} if len(mentioned) == 1 else {}
+    if _RETRY_Q_RE.search(q):
+        cands.append(spec("retries", "max_tool_retries", {"tool": single.get("tool", "*"), "max_repeats": 2}))
+    elif _ERROR_Q_RE.search(q) and ("tool" in q or mentioned):
+        cands.append(spec("errors", "no_tool_errors", dict(single)))
+    if len(mentioned) >= 2 and _ORDER_Q_RE.search(q):
+        cands.append(spec("order", "tool_called", {"tool": mentioned[0], "before_tool": mentioned[1]}))
+    elif len(mentioned) == 1 and not cands and _CALL_Q_RE.search(q):
+        cands.append(spec("called", "tool_called", {"tool": mentioned[0]}))
+    return cands
+
+
+def _item_ok(item: ChecklistItem, answer: str) -> bool:
+    """Whether a checklist answer means the trace is fine for this item (primitive passes)."""
+    return answer == "yes" if item.weight > 0 else answer == "no"
+
+
+def promote_checklist_items_to_primitives(
+    check: CheckSpec,
+    traces: list[CanonicalTrace],
+    llm_client: LLMClient | None = None,
+    *,
+    item_answers: dict[str, dict[str, str]] | None = None,
+    include_rejected: bool = False,
+) -> list[dict[str, Any]]:
+    """Propose deterministic primitives that can replace tool-level checklist items.
+
+    For each item (``tool_only`` or phrased around tool errors / retries / ordering) a
+    candidate primitive is built, challenged with :func:`_validate_primitive`, and compared
+    with the item's checklist answers on ``traces`` (from ``item_answers`` -- trace id ->
+    item id -> yes/no/n/a -- or by running the judge with ``llm_client``). A candidate is
+    promotable when it validates and agrees with >= MIN_PROMOTION_AGREEMENT of at least
+    MIN_PROMOTION_SAMPLES decisive (yes/no) answers. Returns promotable candidates (all
+    candidates with ``include_rejected=True``), each with agreement stats.
+    """
+    tool_names = {name for tr in traces for name in _tool_names(tr)}
+    per_item = [
+        (item, cands)
+        for item in check.items
+        if not item.needs_policy
+        for cands in [_primitive_candidates(item, tool_names)]
+        if cands
+    ]
+    if not per_item:
+        return []
+
+    answers: dict[str, dict[str, str]] = {k: dict(v) for k, v in (item_answers or {}).items()}
+    if llm_client is not None:
+        for tr in traces:
+            if tr.trace_id in answers:
+                continue
+            try:
+                verdict = evaluate_llm_judge(check, tr, llm_client)
+            except Exception:  # noqa: BLE001, S112 - an unscorable trace just drops out of the comparison
+                continue
+            answers[tr.trace_id] = {str(r["id"]): str(r["answer"]) for r in verdict.item_verdicts}
+
+    out: list[dict[str, Any]] = []
+    for item, cands in per_item:
+        for cand in cands:
+            validation = _validate_primitive(cand, traces)
+            agree = compared = 0
+            disagreements: list[str] = []
+            for tr in traces:
+                answer = answers.get(tr.trace_id, {}).get(item.id)
+                if answer not in ("yes", "no"):
+                    continue
+                compared += 1
+                if evaluate_primitive(cand, tr).passed == _item_ok(item, answer):
+                    agree += 1
+                else:
+                    disagreements.append(tr.trace_id)
+            agreement = agree / compared if compared else None
+            promotable = (
+                validation["status"] == "validated"
+                and compared >= MIN_PROMOTION_SAMPLES
+                and agreement is not None
+                and agreement >= MIN_PROMOTION_AGREEMENT
+            )
+            if promotable or include_rejected:
+                out.append(
+                    {
+                        "item_id": item.id,
+                        "question": item.question,
+                        "candidate": cand.model_dump(mode="json"),
+                        "validation_status": validation["status"],
+                        "validation_reason": validation["reason"],
+                        "agreement": agreement,
+                        "n_compared": compared,
+                        "disagreements": disagreements,
+                        "promotable": promotable,
+                    }
+                )
+    return out
 
 
 def validate_checks(

@@ -247,18 +247,32 @@ def test_unverified_judges_are_never_validated() -> None:
     agreeing = _FixedJudge(verdict_for={"bad": False, "good": True})
     consistent = validate_checks(checks, traces, llm_client=agreeing)[0]
     assert consistent["status"] == "inconclusive"
-    assert agreeing.calls == 2
+    # 2 example verdicts + zero-label invariance probes; passing probes never validates a judge
+    assert agreeing.calls > 2
+    assert consistent["zero_label_challenges"] == "passed"
+    assert consistent["invariance_rate"] == 1.0
+    assert consistent["labels_needed_fail"] > 0 and consistent["labels_needed_pass"] > 0
 
 
 def test_judge_trust_requires_sufficient_held_out_calibration() -> None:
-    good = _judge(held_out_tpr=0.9, held_out_tnr=0.85, held_out_n=20, held_out_n_fail=10, held_out_n_pass=10)
+    good = _judge(held_out_tpr=0.95, held_out_tnr=0.95, held_out_n=80, held_out_n_fail=40, held_out_n_pass=40)
+    # Good point estimates (9/10, 8/10) but the 95% Wilson lower bounds (~0.60, ~0.49) are too thin
+    thin = _judge(held_out_tpr=0.9, held_out_tnr=0.85, held_out_n=20, held_out_n_fail=10, held_out_n_pass=10)
     weak = _judge(held_out_tpr=0.5, held_out_tnr=0.9, held_out_n=20, held_out_n_fail=10, held_out_n_pass=10)
     tiny = _judge(held_out_tpr=1.0, held_out_tnr=1.0, held_out_n=2, held_out_n_fail=1, held_out_n_pass=1)
-    good.id, weak.id, tiny.id = "good", "weak", "tiny"
-    results = _by_id(validate_checks(ChecksFile(checks=[good, weak, tiny]), []))
+    good.id, thin.id, weak.id, tiny.id = "good", "thin", "weak", "tiny"
+    results = _by_id(validate_checks(ChecksFile(checks=[good, thin, weak, tiny]), []))
     assert results["good"]["status"] == "validated"
+    assert results["good"]["wilson_tpr_low"] >= 0.7 and results["good"]["wilson_tnr_low"] >= 0.7
+    assert results["good"]["labels_needed_fail"] == 0 and results["good"]["labels_needed_pass"] == 0
+    assert results["thin"]["status"] == "inconclusive"
+    assert results["thin"]["wilson_tpr_low"] < 0.7 and results["thin"]["labels_needed_fail"] > 0
+    assert "Wilson" in results["thin"]["reason"]
     assert results["weak"]["status"] == "rejected"
+    assert results["weak"]["labels_needed_fail"] is None  # more labels cannot rescue a 50% TPR
     assert results["tiny"]["status"] == "inconclusive"  # perfect on 2 labels proves nothing
+    # 9/9 is the smallest perfect record whose Wilson lower bound (0.7008) clears 0.70
+    assert results["tiny"]["labels_needed_fail"] == 8 and results["tiny"]["labels_needed_pass"] == 8
 
 
 # --------------------------------------------------------------------------- discovery + generation
