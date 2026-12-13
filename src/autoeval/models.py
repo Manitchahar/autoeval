@@ -197,6 +197,26 @@ class JudgeCalibrationMeta(BaseModel):
     calibrated_at: datetime | None = None
 
 
+class ChecklistItem(BaseModel):
+    """One atomic yes/no question an LLM judge answers about a trace.
+
+    ``weight`` is signed (HealthBench style): a positive weight marks desired behaviour
+    ("yes" is good), a negative weight marks a violation ("yes" is bad), and ``0.0`` marks a
+    diagnostic item that is recorded but never scored. ``critical`` items veto the verdict
+    when violated. ``needs_policy`` items encode an unresolved policy question: when the
+    trace hinges on it the judge abstains instead of guessing. ``tool_only`` hints that the
+    item is answerable from tool events alone and is a candidate for deterministic promotion.
+    """
+
+    id: str
+    question: str
+    critical: bool = False
+    weight: float = 1.0
+    applies_when: str | None = None
+    needs_policy: bool = False
+    tool_only: bool = False
+
+
 class CheckSpec(BaseModel):
     """A single evaluator check stored in git-tracked `checks.yaml`."""
 
@@ -223,6 +243,7 @@ class CheckSpec(BaseModel):
     binary: bool = True
     rubric: str = ""
     examples: list[dict[str, Any]] = Field(default_factory=list)
+    items: list[ChecklistItem] = Field(default_factory=list)
     calibration: JudgeCalibrationMeta = Field(default_factory=JudgeCalibrationMeta)
 
 
@@ -283,6 +304,8 @@ class CheckVerdict(BaseModel):
     cost_usd: float = 0.0
     latency_ms: float = 0.0
     rubric_version: int = 1
+    abstained: bool = False
+    item_verdicts: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class PassRateEstimate(BaseModel):
