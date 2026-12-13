@@ -110,8 +110,8 @@ def estimate_pass_rate(
             warning="Uncalibrated judge: run autoeval calibrate for bias-corrected CI",
         )
 
-    youden = tpr + tnr - 1
-    corrected = _clamp((raw + tpr - 1) / youden)
+    youden = tpr + tnr - 1.0
+    corrected = raw if (tpr == 1.0 and tnr == 1.0) else _clamp((raw + tpr - 1.0) / youden)
     # Partial derivatives w.r.t. observed rate, TNR, and TPR, respectively.
     variance = (
         _proportion_variance(raw, n)
