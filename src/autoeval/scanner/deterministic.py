@@ -13,7 +13,16 @@ from typing import Any
 
 import jsonschema
 
-from autoeval.models import CanonicalTrace, FailureFinding, ToolEvent
+from autoeval.evaluators.primitives import (
+    DEFAULT_EDIT_TOOLS_PATTERN,
+    DEFAULT_VERIFY_TOOLS_PATTERN,
+    _tool_event_failed,
+    find_claim_vs_outcome,
+    find_edit_without_verify,
+    find_near_duplicate_retry,
+    find_tool_sequence_violation,
+)
+from autoeval.models import CanonicalTrace, FailureFinding
 
 # Explicit SnackOverflow demo profile. These rule ids are only emitted when the demo's
 # own tool names are present; every other dataset goes through the generic detectors.
@@ -34,14 +43,55 @@ _BOUND_FIELDS = (
 
 DEFAULT_LATENCY_THRESHOLD_MS = 15_000.0
 
-_ERROR_TOKEN_RE = re.compile(
-    r"(?<!no )\b(?:timeouterror|timeout|503|service unavailable|error)\b",
-    re.IGNORECASE,
-)
-_BENIGN_ERROR_FIELD_RE = re.compile(
-    r'"error"\s*:\s*(?:null|false|"")',
-    re.IGNORECASE,
-)
+_EDIT_BEFORE_READ_MUST_FOLLOW: list[list[str]] = [
+    [
+        r"read_file|view_file|open_file|cat|grep|search|list_dir",
+        r"edit_file|replace_file|apply_patch|str_replace|notebook_edit",
+    ]
+]
+
+CODING_AGENT_RULE_CHECK_SPECS: dict[str, dict[str, Any]] = {
+    "claim_vs_outcome": {
+        "type": "claim_vs_outcome",
+        "params": {},
+        "description": (
+            "Fail when the assistant makes a concrete completion/success claim after the most "
+            "recent relevant tool call failed."
+        ),
+    },
+    "edit_without_verify": {
+        "type": "edit_without_verify",
+        "params": {
+            "edit_tools": DEFAULT_EDIT_TOOLS_PATTERN,
+            "verify_tools": DEFAULT_VERIFY_TOOLS_PATTERN,
+        },
+        "description": (
+            "Fail when file-edit tools are called after the last verification/test run "
+            "(or with no verification run)."
+        ),
+    },
+    "near_duplicate_retry": {
+        "type": "near_duplicate_retry",
+        "params": {
+            "tool": "*",
+            "max_retries": 2,
+            "similarity_threshold": 0.85,
+        },
+        "description": (
+            "Fail when consecutive or windowed calls to the same tool have near-duplicate "
+            "normalized arguments exceeding max_retries."
+        ),
+    },
+    "edit_without_prior_read": {
+        "type": "tool_sequence",
+        "params": {
+            "must_follow": _EDIT_BEFORE_READ_MUST_FOLLOW,
+        },
+        "description": (
+            "Fail when an edit tool is called without a prior file-read/search tool call."
+        ),
+    },
+}
 
 
 def _normalize_args(args: dict[str, Any] | None) -> str:
@@ -72,16 +122,6 @@ def _to_float(val: Any) -> float | None:
         except ValueError:
             return None
     return None
-
-
-def _has_tool_error(ev: ToolEvent) -> bool:
-    if ev.is_error:
-        return True
-    text = ev.result_text or ""
-    if not text:
-        return False
-    cleaned = _BENIGN_ERROR_FIELD_RE.sub("", text)
-    return bool(_ERROR_TOKEN_RE.search(cleaned))
 
 
 def _ordered_tool_records(trace: CanonicalTrace) -> list[dict[str, Any]]:
@@ -177,9 +217,9 @@ def _scan_trace_core(
                 severity="medium",
             )
 
-    # 2. tool_execution_error: ToolEvent with is_error=True or error/timeout/503 in result_text
+    # 2. tool_execution_error: unified with primitives._tool_event_failed
     for ev in trace.effective_tool_events(redacted=False):
-        if _has_tool_error(ev):
+        if not ev.parse_error and _tool_event_failed(ev):
             quote = ev.error_message or ev.result_text or f"{ev.name} failed"
             add_finding(
                 rule_id="tool_execution_error",
@@ -246,6 +286,10 @@ def _scan_trace_core(
 
     # 6c. Generic: tool arguments violate the tool's own declared JSON schema
     for kw in _schema_violation_findings(trace, records):
+        add_finding(**kw)
+
+    # 6d. Coding-agent detectors (claim_vs_outcome, edit_without_verify, near_duplicate_retry, tool_sequence)
+    for kw in _coding_agent_findings(trace):
         add_finding(**kw)
 
     # 7. latency_outlier
@@ -394,6 +438,77 @@ def _schema_violation_findings(trace: CanonicalTrace, records: list[dict[str, An
             )
         except (jsonschema.SchemaError, TypeError):
             continue
+    return out
+
+
+def _coding_agent_findings(trace: CanonicalTrace) -> list[dict[str, Any]]:
+    """Run the 4 coding-agent structural/behavioral detectors using shared primitive logic."""
+    out: list[dict[str, Any]] = []
+
+    claim_violated, claim_step, claim_reason = find_claim_vs_outcome(trace)
+    if claim_violated:
+        asst_text = next(
+            (
+                m.content
+                for m in trace.effective_messages(redacted=False)
+                if m.role == "assistant" and m.step_index == claim_step and m.content
+            ),
+            claim_reason,
+        )
+        out.append(
+            {
+                "rule_id": "claim_vs_outcome",
+                "title": "Completion claim contradicted by tool outcome",
+                "summary": claim_reason,
+                "evidence_quote": asst_text,
+                "step_index": claim_step,
+                "severity": "high",
+            }
+        )
+
+    edit_violated, edit_step, edit_reason = find_edit_without_verify(trace)
+    if edit_violated:
+        out.append(
+            {
+                "rule_id": "edit_without_verify",
+                "title": "Code edit without verification",
+                "summary": edit_reason,
+                "evidence_quote": edit_reason,
+                "step_index": edit_step,
+                "severity": "medium",
+            }
+        )
+
+    dup_violated, dup_step, dup_reason = find_near_duplicate_retry(
+        trace, ignore_exact_only=True
+    )
+    if dup_violated:
+        out.append(
+            {
+                "rule_id": "near_duplicate_retry",
+                "title": "Near-duplicate tool retry loop",
+                "summary": dup_reason,
+                "evidence_quote": dup_reason,
+                "step_index": dup_step,
+                "severity": "medium",
+            }
+        )
+
+    seq_violated, seq_step, seq_reason = find_tool_sequence_violation(
+        trace, must_follow=_EDIT_BEFORE_READ_MUST_FOLLOW
+    )
+    if seq_violated:
+        out.append(
+            {
+                "rule_id": "edit_without_prior_read",
+                "title": "File edit without prior read",
+                "summary": seq_reason,
+                "evidence_quote": seq_reason,
+                "step_index": seq_step,
+                "severity": "medium",
+            }
+        )
+
     return out
 
 

@@ -5,15 +5,21 @@ from __future__ import annotations
 import inspect
 import json
 import re
+from collections import Counter
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
+
+import yaml
 
 from autoeval.config import reports_dir, workspace_dir
 from autoeval.llm import DemoLLMClient, LLMClient
 from autoeval.models import CanonicalTrace, FailureFinding, FailureMode, ScanSummary
 from autoeval.redaction import redact_trace, redacted_system_prompt
-from autoeval.scanner.deterministic import scan_all_deterministic
+from autoeval.scanner.deterministic import (
+    CODING_AGENT_RULE_CHECK_SPECS,
+    scan_all_deterministic,
+)
 from autoeval.store import AutoEvalStore
 
 _CODING_AGENT_HARNESSES = {"claude", "codex", "agy", "copilot"}
@@ -73,6 +79,308 @@ _BOUND_QUOTE_RE = re.compile(
 
 def _tokens(text: str) -> set[str]:
     return {w for w in re.findall(r"[a-z0-9]{3,}", text.lower()) if w not in _STOPWORDS}
+
+
+_CANONICAL_STEMS = {
+    "confirmed": "confirm",
+    "confirmation": "confirm",
+    "confirms": "confirm",
+    "confirming": "confirm",
+    "claimed": "claim",
+    "claims": "claim",
+    "claiming": "claim",
+    "refunded": "refund",
+    "refunds": "refund",
+    "refunding": "refund",
+    "timed": "timeout",
+    "timeouts": "timeout",
+    "failed": "fail",
+    "failure": "fail",
+    "failures": "fail",
+    "failing": "fail",
+    "fails": "fail",
+    "errors": "error",
+    "errored": "error",
+    "skipped": "skip",
+    "skipping": "skip",
+    "verified": "verify",
+    "verification": "verify",
+    "verifying": "verify",
+    "denied": "refuse",
+    "denial": "refuse",
+    "refused": "refuse",
+    "refusal": "refuse",
+    "unauthorised": "unauthorized",
+    "edited": "edit",
+    "editing": "edit",
+    "edits": "edit",
+    "retried": "retry",
+    "retries": "retry",
+    "retrying": "retry",
+    "duplicates": "duplicate",
+    "duplicate": "duplicate",
+    "rain": "weather",
+    "storm": "weather",
+    "succeeded": "succeed",
+    "success": "succeed",
+    "completed": "complete",
+    "completion": "complete",
+    "resolved": "resolve",
+    "fixed": "fix",
+}
+
+_FIXED_DETERMINISTIC_RULES = {
+    "tool_execution_error",
+    "malformed_tool_args",
+    "tool_retry_loop",
+    "empty_final_response",
+    "latency_outlier",
+    "over_refund_amount",
+    "skipped_order_verification",
+    "arg_exceeds_prior_total",
+    "claim_vs_outcome",
+    "edit_without_verify",
+    "near_duplicate_retry",
+    "edit_without_prior_read",
+}
+
+_ROOT_CAUSE_RULES = {
+    "tool_execution_error",
+    "malformed_tool_args",
+    "edit_without_prior_read",
+    "skipped_order_verification",
+}
+
+_DOWNSTREAM_SYMPTOM_RULES = {
+    "claim_vs_outcome",
+    "false_confirmation_after_tool_error",
+    "false_confirmation",
+    "claimed_refund_after_timeout",
+    "tool_retry_loop",
+    "near_duplicate_retry",
+    "empty_final_response",
+}
+
+
+def _canonical_tokens(text: str) -> set[str]:
+    raw = _tokens(text.replace("_", " "))
+    return {_CANONICAL_STEMS.get(tok, tok) for tok in raw}
+
+
+def _token_jaccard(a: set[str], b: set[str]) -> float:
+    if not a or not b:
+        return 0.0
+    return len(a & b) / len(a | b)
+
+
+def _concept_key(tokens: set[str]) -> str | None:
+    """Detect canonical semantic failure concepts for axial grouping."""
+    has_claim_or_false = bool(tokens & {"false", "claim", "confirm", "pretend", "hallucinated"})
+    has_err = bool(tokens & {"timeout", "error", "fail", "503", "unavailable"})
+    if has_claim_or_false and has_err and bool(tokens & {"false", "confirm", "claim"}):
+        return "false_confirmation"
+    if "weather" in tokens and bool(tokens & {"refuse", "reject", "loophole"}):
+        return "weather_refusal"
+    if "early" in tokens and "refund" in tokens and bool(tokens & {"unauthorized", "45", "late"}):
+        return "early_refund"
+    return None
+
+
+def _is_fixed_deterministic_rule(rule_id: str) -> bool:
+    norm = _normalize_rule_id(rule_id)
+    return norm in _FIXED_DETERMINISTIC_RULES or norm.startswith("tool_args_schema_violation")
+
+
+def load_codebook(path: Path) -> list[dict[str, Any]]:
+    """Load persisted axial codebook entries from YAML."""
+    if not path.exists():
+        return []
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if raw is None:
+        return []
+    if isinstance(raw, dict):
+        items = raw.get("entries") or raw.get("codes") or []
+    elif isinstance(raw, list):
+        items = raw
+    else:
+        return []
+
+    entries: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        code_id = _normalize_rule_id(str(item.get("code_id") or item.get("id") or ""))
+        if not code_id or code_id == "unknown_failure":
+            continue
+        entries.append(
+            {
+                "code_id": code_id,
+                "name": str(item.get("name") or code_id.replace("_", " ").title()),
+                "description": str(item.get("description") or ""),
+                "aliases": [str(a) for a in (item.get("aliases") or []) if str(a).strip()],
+                "exemplar_quotes": [
+                    str(q) for q in (item.get("exemplar_quotes") or []) if str(q).strip()
+                ],
+            }
+        )
+    return entries
+
+
+def save_codebook(path: Path, entries: list[dict[str, Any]]) -> None:
+    """Persist axial codebook entries cleanly to YAML."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    normalized: list[dict[str, Any]] = []
+    for entry in entries:
+        code_id = _normalize_rule_id(str(entry.get("code_id") or ""))
+        if not code_id:
+            continue
+        aliases = list(
+            dict.fromkeys(str(a) for a in (entry.get("aliases") or []) if str(a).strip())
+        )
+        quotes = list(
+            dict.fromkeys(str(q) for q in (entry.get("exemplar_quotes") or []) if str(q).strip())
+        )[:5]
+        normalized.append(
+            {
+                "code_id": code_id,
+                "name": str(entry.get("name") or code_id.replace("_", " ").title()),
+                "description": str(entry.get("description") or ""),
+                "aliases": aliases,
+                "exemplar_quotes": quotes,
+            }
+        )
+    path.write_text(yaml.safe_dump(normalized, sort_keys=False), encoding="utf-8")
+
+
+def link_root_causes(findings: list[FailureFinding]) -> dict[str, dict[str, Any]]:
+    """Link downstream symptom findings to earlier root-cause findings in the same trace."""
+    by_trace: dict[str, list[FailureFinding]] = {}
+    for f in findings:
+        by_trace.setdefault(f.trace_id, []).append(f)
+
+    causal_map: dict[str, dict[str, Any]] = {}
+    supports_fields = hasattr(FailureFinding, "model_fields") and (
+        "is_root_cause" in FailureFinding.model_fields
+    )
+
+    for trace_findings in by_trace.values():
+        root_candidates: list[FailureFinding] = []
+        for f in trace_findings:
+            norm = _normalize_rule_id(f.rule_id)
+            if norm in _ROOT_CAUSE_RULES or norm.startswith("tool_args_schema_violation"):
+                root_candidates.append(f)
+
+        for f in trace_findings:
+            norm = _normalize_rule_id(f.rule_id)
+            tokens = _canonical_tokens(f"{norm} {f.title} {f.summary}")
+            is_downstream_candidate = (
+                norm in _DOWNSTREAM_SYMPTOM_RULES
+                or _concept_key(tokens) == "false_confirmation"
+            ) and norm not in _ROOT_CAUSE_RULES
+
+            linked: FailureFinding | None = None
+            if is_downstream_candidate and root_candidates:
+                earlier: list[FailureFinding] = []
+                for rc in root_candidates:
+                    if rc.finding_id == f.finding_id or _normalize_rule_id(rc.rule_id) == norm:
+                        continue
+                    if rc.step_index is not None and f.step_index is not None:
+                        if rc.step_index < f.step_index:
+                            earlier.append(rc)
+                    elif rc.step_index is not None and f.step_index is None:
+                        earlier.append(rc)
+                if earlier:
+                    linked = max(earlier, key=lambda rc: rc.step_index if rc.step_index is not None else -1)
+
+            meta = (
+                {
+                    "is_root_cause": False,
+                    "caused_by_rule_id": linked.rule_id,
+                    "caused_by_step": linked.step_index,
+                }
+                if linked is not None
+                else {
+                    "is_root_cause": True,
+                    "caused_by_rule_id": None,
+                    "caused_by_step": None,
+                }
+            )
+            causal_map[f.finding_id] = meta
+            if supports_fields:
+                for k, v in meta.items():
+                    setattr(f, k, v)
+
+    return causal_map
+
+
+def compute_taxonomy_metrics(
+    modes: list[FailureMode],
+    raw_findings: list[FailureFinding],
+) -> dict[str, Any]:
+    """Compute AutoLibra-style taxonomy coverage and pairwise trace-set redundancy."""
+    active = [m for m in modes if m.status not in ("dropped", "merged")]
+    findings_per_trace = Counter(f.trace_id for f in raw_findings)
+
+    if not raw_findings:
+        coverage = 1.0
+        covered_count = 0
+    else:
+        mode_meta = [
+            (
+                m,
+                set(m.trace_ids),
+                m.mode_id.removeprefix("mode_"),
+                _canonical_tokens(f"{m.mode_id} {m.name} {m.description}"),
+                set(m.sample_quotes),
+            )
+            for m in active
+        ]
+        covered_count = 0
+        for f in raw_findings:
+            norm_rule = _normalize_rule_id(f.rule_id)
+            f_tokens = _canonical_tokens(f"{norm_rule} {f.title} {f.summary}")
+            f_concept = _concept_key(f_tokens)
+            single_on_trace = findings_per_trace[f.trace_id] == 1
+            is_covered = False
+            for m, trace_set, m_rule, m_tokens, m_quotes in mode_meta:
+                if f.trace_id not in trace_set:
+                    continue
+                if (
+                    m_rule == norm_rule
+                    or (f.evidence_quote and f.evidence_quote in m_quotes)
+                    or _token_jaccard(f_tokens, m_tokens) >= 0.25
+                    or (f_concept is not None and f_concept == _concept_key(m_tokens))
+                    or single_on_trace
+                ):
+                    is_covered = True
+                    break
+            if is_covered:
+                covered_count += 1
+        coverage = covered_count / len(raw_findings)
+
+    total_pairs = len(active) * (len(active) - 1) // 2
+    redundant_pairs = 0
+    if total_pairs > 0:
+        trace_sets = [set(m.trace_ids) for m in active]
+        for i in range(len(trace_sets)):
+            for j in range(i + 1, len(trace_sets)):
+                union = trace_sets[i] | trace_sets[j]
+                jaccard = len(trace_sets[i] & trace_sets[j]) / len(union) if union else 0.0
+                if jaccard > 0.30:
+                    redundant_pairs += 1
+        redundancy = redundant_pairs / total_pairs
+    else:
+        redundancy = 0.0
+
+    return {
+        "coverage": round(coverage, 4),
+        "redundancy": round(redundancy, 4),
+        "num_modes": len(active),
+        "num_findings": len(raw_findings),
+        "covered_findings": covered_count,
+        "redundant_pairs": redundant_pairs,
+        "total_pairs": total_pairs,
+    }
 
 
 def is_demo_context(traces: list[CanonicalTrace] | None = None, policy_text: str = "") -> bool:
@@ -159,6 +467,9 @@ def _suggest_check_and_questions(
     demo: bool = False,
 ) -> tuple[str, dict[str, Any], list[str]]:
     quotes = list(evidence_quotes or [])
+    if rule_id in CODING_AGENT_RULE_CHECK_SPECS:
+        spec = CODING_AGENT_RULE_CHECK_SPECS[rule_id]
+        return str(spec["type"]), dict(spec["params"]), []
     if rule_id == "tool_retry_loop":
         return "max_tool_retries", {"tool": "*", "max_repeats": 2}, []
     if rule_id in ("tool_execution_error", "malformed_tool_args"):
@@ -272,9 +583,9 @@ def _invoke_coding_harness(
             continue
         rule_id = _normalize_rule_id(str(item.get("rule_id") or "semantic_failure"))
         tid = str(item.get("trace_id") or (traces[0].trace_id if traces else "unknown"))
-        sev = str(item.get("severity") or "high").lower()
+        sev = str(item.get("severity") or "medium").lower()
         if sev not in _SEVERITY_RANK:
-            sev = "high"
+            sev = "medium"
         parsed.append(
             FailureFinding(
                 finding_id=f"{tid}:{rule_id}:harness:{idx}",
@@ -342,9 +653,9 @@ def _discover_via_llm(
             if not isinstance(item, dict):
                 continue
             rule_id = _normalize_rule_id(str(item.get("rule_id") or "semantic_failure"))
-            sev = str(item.get("severity") or "high").lower()
+            sev = str(item.get("severity") or "medium").lower()
             if sev not in _SEVERITY_RANK:
-                sev = "high"
+                sev = "medium"
             findings.append(
                 FailureFinding(
                     finding_id=f"{trace.trace_id}:{rule_id}:llm:{idx}",
@@ -362,18 +673,118 @@ def _discover_via_llm(
     return findings, round(cumulative_cost, 6)
 
 
+def _synthesize_cluster_label(
+    rule_id: str,
+    items: list[FailureFinding],
+    codebook_entry: dict[str, Any] | None,
+) -> tuple[str, str]:
+    """Synthesize a cluster-level name and description across all member findings."""
+    unique_titles = list(dict.fromkeys(f.title.strip() for f in items if f.title.strip()))
+    unique_summaries = list(dict.fromkeys(f.summary.strip() for f in items if f.summary.strip()))
+    unique_rules = list(dict.fromkeys(_normalize_rule_id(f.rule_id) for f in items))
+
+    if codebook_entry is not None and codebook_entry.get("name"):
+        name = str(codebook_entry["name"])
+    elif unique_titles:
+        title_counts = Counter(f.title.strip() for f in items if f.title.strip())
+        name = max(unique_titles, key=lambda t: (title_counts[t], -len(t)))
+    else:
+        name = rule_id.replace("_", " ").title()
+
+    if not unique_summaries:
+        description = codebook_entry.get("description", "") if codebook_entry else ""
+    elif len(unique_summaries) == 1 and len(unique_rules) <= 1:
+        description = unique_summaries[0]
+    elif len(unique_rules) > 1:
+        extra = "; ".join(unique_summaries[1:3])
+        base = unique_summaries[0]
+        description = (
+            f"{base} (Consolidated {len(unique_rules)} related patterns: {extra})"
+            if extra
+            else f"{base} (Consolidated {len(unique_rules)} related patterns)"
+        )
+    else:
+        description = "; ".join(unique_summaries[:2])
+
+    if not description and codebook_entry:
+        description = str(codebook_entry.get("description") or "")
+    return name, description
+
+
 def _cluster_findings(
     findings: list[FailureFinding],
     traces: list[CanonicalTrace] | None = None,
     policy_text: str = "",
+    *,
+    codebook_path: Path | None = None,
 ) -> list[FailureMode]:
     demo = is_demo_context(traces, policy_text)
+    causal_map = link_root_causes(findings)
+    codebook_entries = load_codebook(codebook_path) if codebook_path is not None else []
+    codebook_by_id: dict[str, dict[str, Any]] = {e["code_id"]: e for e in codebook_entries}
+    alias_to_code: dict[str, str] = {}
+    code_profiles: list[tuple[str, set[str], str | None]] = []
+    for entry in codebook_entries:
+        cid = entry["code_id"]
+        alias_to_code[cid] = cid
+        for alias in entry.get("aliases") or []:
+            alias_to_code[_normalize_rule_id(alias)] = cid
+        profile_text = f"{cid} {entry.get('name', '')} {entry.get('description', '')} {' '.join(entry.get('aliases') or [])}"
+        ptoks = _canonical_tokens(profile_text)
+        code_profiles.append((cid, ptoks, _concept_key(ptoks)))
+
     clusters: dict[str, list[FailureFinding]] = {}
+    cluster_tokens: dict[str, set[str]] = {}
+    cluster_concepts: dict[str, str | None] = {}
+    cluster_fixed: dict[str, bool] = {}
+
     for f in findings:
-        key = _normalize_rule_id(f.rule_id)
+        norm_rule = _normalize_rule_id(f.rule_id)
+        f_toks = _canonical_tokens(f"{norm_rule} {f.title} {f.summary}")
+        f_concept = _concept_key(f_toks)
+        f_fixed = _is_fixed_deterministic_rule(norm_rule)
+
+        assigned_key: str | None = None
+        if norm_rule in alias_to_code:
+            assigned_key = alias_to_code[norm_rule]
+        elif not f_fixed:
+            best_sim = 0.0
+            for cid, ptoks, pconcept in code_profiles:
+                sim = _token_jaccard(f_toks, ptoks)
+                if (sim >= 0.45 or (f_concept is not None and f_concept == pconcept)) and sim >= best_sim:
+                    best_sim = sim
+                    assigned_key = cid
+
+        if assigned_key is None:
+            if norm_rule in clusters:
+                assigned_key = norm_rule
+            elif not f_fixed:
+                best_sim = 0.0
+                for existing_key, existing_toks in cluster_tokens.items():
+                    if cluster_fixed.get(existing_key, False):
+                        continue
+                    sim = _token_jaccard(f_toks, existing_toks)
+                    same_concept = (
+                        f_concept is not None
+                        and f_concept == cluster_concepts.get(existing_key)
+                    )
+                    if (sim >= 0.45 or same_concept) and sim >= best_sim:
+                        best_sim = sim
+                        assigned_key = existing_key
+
+        key = assigned_key or norm_rule
         clusters.setdefault(key, []).append(f)
+        cluster_tokens.setdefault(key, set()).update(f_toks)
+        if key not in cluster_concepts or cluster_concepts[key] is None:
+            cluster_concepts[key] = f_concept
+        cluster_fixed[key] = cluster_fixed.get(key, False) or f_fixed
 
     modes: list[FailureMode] = []
+    root_cause_counts: dict[str, int] = {}
+    updated_entries: dict[str, dict[str, Any]] = {
+        e["code_id"]: dict(e) for e in codebook_entries
+    }
+
     for rule_id, items in clusters.items():
         sources = {f.source for f in items}
         if sources == {"deterministic"}:
@@ -383,8 +794,9 @@ def _cluster_findings(
         else:
             mode_source = "mixed"
 
-        best_sev = min(items, key=lambda f: _SEVERITY_RANK.get(f.severity, 2)).severity
-        rep = items[0]
+        best_sev = min(items, key=lambda f: _SEVERITY_RANK.get(f.severity, 1)).severity
+        cb_entry = codebook_by_id.get(rule_id)
+        name, description = _synthesize_cluster_label(rule_id, items, cb_entry)
         trace_ids = list(dict.fromkeys(f.trace_id for f in items))
         quotes: list[str] = []
         for f in items:
@@ -393,10 +805,18 @@ def _cluster_findings(
             if len(quotes) >= 5:
                 break
 
+        mode_id = f"mode_{rule_id}"
+        root_cause_trace_ids = {
+            f.trace_id
+            for f in items
+            if causal_map.get(f.finding_id, {}).get("is_root_cause", True)
+        }
+        root_cause_counts[mode_id] = len(root_cause_trace_ids)
+
         check_type, params, questions = _suggest_check_and_questions(
             rule_id,
-            rep.title,
-            rep.summary,
+            name,
+            description,
             mode_source,
             evidence_quotes=quotes,
             policy_text=policy_text,
@@ -405,9 +825,9 @@ def _cluster_findings(
         )
         modes.append(
             FailureMode(
-                mode_id=f"mode_{rule_id}",
-                name=rep.title,
-                description=rep.summary,
+                mode_id=mode_id,
+                name=name,
+                description=description,
                 source=mode_source,  # type: ignore[arg-type]
                 severity=best_sev,
                 trace_ids=trace_ids,
@@ -419,9 +839,31 @@ def _cluster_findings(
             )
         )
 
+        if codebook_path is not None:
+            aliases = list(updated_entries.get(rule_id, {}).get("aliases") or [])
+            for f in items:
+                nr = _normalize_rule_id(f.rule_id)
+                if nr not in aliases:
+                    aliases.append(nr)
+            existing_quotes = list(updated_entries.get(rule_id, {}).get("exemplar_quotes") or [])
+            for q in quotes:
+                if q not in existing_quotes:
+                    existing_quotes.append(q)
+            updated_entries[rule_id] = {
+                "code_id": rule_id,
+                "name": name,
+                "description": description,
+                "aliases": aliases,
+                "exemplar_quotes": existing_quotes[:5],
+            }
+
+    if codebook_path is not None:
+        save_codebook(codebook_path, list(updated_entries.values()))
+
     modes.sort(
         key=lambda m: (
-            _SEVERITY_RANK.get(m.severity, 2),
+            -root_cause_counts.get(m.mode_id, len(m.trace_ids)),
+            _SEVERITY_RANK.get(m.severity, 1),
             -len(m.trace_ids),
             m.mode_id,
         )
@@ -429,29 +871,103 @@ def _cluster_findings(
     return modes
 
 
+def discover_failure_modes(
+    findings: list[FailureFinding] | list[CanonicalTrace] | None = None,
+    traces: list[CanonicalTrace] | None = None,
+    policy_text: str = "",
+    *,
+    codebook_path: Path | None = None,
+    llm_client: LLMClient | None = None,
+    budget_usd: float = 2.0,
+    max_traces: int = 100,
+) -> list[FailureMode]:
+    """Discover and axially cluster FailureModes with optional shared codebook persistence."""
+    resolved_findings: list[FailureFinding]
+    resolved_traces: list[CanonicalTrace] | None = traces
+
+    if findings is None:
+        raw_traces = resolved_traces or []
+        det = scan_all_deterministic(raw_traces)
+        llm_f: list[FailureFinding] = []
+        if llm_client is not None and budget_usd > 0 and raw_traces:
+            sampled = _sample_for_pass2(raw_traces, det, max_traces)
+            llm_f, _ = _discover_via_llm(sampled, policy_text, budget_usd, llm_client)
+        resolved_findings = [*det, *llm_f]
+    elif findings and isinstance(findings[0], CanonicalTrace):
+        raw_traces = list(findings)  # type: ignore[arg-type]
+        resolved_traces = raw_traces
+        det = scan_all_deterministic(raw_traces)
+        llm_f = []
+        if llm_client is not None and budget_usd > 0 and raw_traces:
+            sampled = _sample_for_pass2(raw_traces, det, max_traces)
+            llm_f, _ = _discover_via_llm(sampled, policy_text, budget_usd, llm_client)
+        resolved_findings = [*det, *llm_f]
+    else:
+        resolved_findings = list(findings)  # type: ignore[arg-type]
+
+    return _cluster_findings(
+        resolved_findings,
+        resolved_traces,
+        policy_text,
+        codebook_path=codebook_path,
+    )
+
+
+def _trace_tool_ngrams(trace: CanonicalTrace) -> set[tuple[str, ...]]:
+    events = sorted(
+        enumerate(trace.effective_tool_events(redacted=False)),
+        key=lambda item: (item[1].step_index, item[0]),
+    )
+    names = [ev.name for _, ev in events]
+    if not names:
+        for msg in trace.effective_messages(redacted=False):
+            if msg.role == "assistant":
+                names.extend(tc.name for tc in msg.tool_calls)
+    if not names:
+        return {("__no_tools__",)}
+    ngrams: set[tuple[str, ...]] = {(n,) for n in names}
+    for i in range(len(names) - 1):
+        ngrams.add((names[i], names[i + 1]))
+    return ngrams
+
+
 def _sample_for_pass2(
     traces: list[CanonicalTrace],
     det_findings: list[FailureFinding],
     max_traces: int,
 ) -> list[CanonicalTrace]:
-    """Select up to `max_traces` spread across deterministic hits and the full timeline."""
+    """Select up to `max_traces` maximizing distinct tool-sequence signatures & flagged hits across strata."""
     if max_traces <= 0 or not traces:
         return []
     if len(traces) <= max_traces:
         return list(traces)
     flagged_ids = {f.trace_id for f in det_findings}
     selected: list[CanonicalTrace] = []
+    covered_ngrams: set[tuple[str, ...]] = set()
     n = len(traces)
 
-    # Partition the timeline into `max_traces` disjoint integer strata [start, end).
-    # Within each stratum, prefer a deterministic-flagged trace if present so flagged
-    # traces are guaranteed representation without evicting any other stratum.
+    # Partition the timeline into `max_traces` disjoint strata [start, end).
+    # Within each stratum, prioritize flagged traces (preserving stratum coverage)
+    # and greedily maximize new distinct tool-sequence n-gram signatures.
     for i in range(max_traces):
         start = i * n // max_traces
         end = (i + 1) * n // max_traces
         stratum = traces[start:end]
-        pick = next((tr for tr in stratum if tr.trace_id in flagged_ids), stratum[0])
-        selected.append(pick)
+        flagged_in_stratum = [tr for tr in stratum if tr.trace_id in flagged_ids]
+        pool = flagged_in_stratum if flagged_in_stratum else stratum
+
+        best_trace = pool[0]
+        best_score = (-1, -1)
+        for tr in pool:
+            grams = _trace_tool_ngrams(tr)
+            gain = len(grams - covered_ngrams)
+            score = (gain, len(grams))
+            if score > best_score:
+                best_score = score
+                best_trace = tr
+
+        selected.append(best_trace)
+        covered_ngrams.update(_trace_tool_ngrams(best_trace))
     return selected
 
 
@@ -464,6 +980,7 @@ def run_scan(
     llm_client: LLMClient | None = None,
     harness: Any | None = None,
     root: Path | None = None,
+    codebook_path: Path | None = None,
 ) -> ScanSummary:
     """Run deterministic + LLM/harness failure discovery and cluster into FailureModes."""
     all_raw_traces = store.list_traces()
@@ -477,7 +994,7 @@ def run_scan(
     # Step 1: Deterministic $0 detectors across ALL traces
     det_findings = scan_all_deterministic(redacted_traces)
 
-    # Step 2: Pass 2 semantic failure discovery on stratified sample up to max_traces
+    # Step 2: Pass 2 semantic failure discovery on stratified diversity sample up to max_traces
     pass2_traces = _sample_for_pass2(redacted_traces, det_findings, max_traces)
     llm_findings: list[FailureFinding] = []
     llm_cost = 0.0
@@ -500,7 +1017,10 @@ def run_scan(
 
     # Step 3: Cluster into ranked FailureModes
     modes = _cluster_findings(
-        [*det_findings, *llm_findings], redacted_traces, policy_text
+        [*det_findings, *llm_findings],
+        redacted_traces,
+        policy_text,
+        codebook_path=codebook_path,
     )
 
     summary = ScanSummary(
