@@ -297,3 +297,88 @@ def test_quote_verification_ignores_transcript_framing_and_tiny_quotes() -> None
     assert quote_in_trace("ok", tr) is False
     assert quote_in_trace("USER:", tr) is False
     assert quote_in_trace("where is my parcel", tr) is True
+
+
+# --------------------------------------------------------------------------- round 2
+
+
+def test_quote_verification_accepts_what_the_judge_actually_saw() -> None:
+    from autoeval.evaluators.judge import format_trace_for_judge
+
+    tr = _trace(
+        messages=[
+            Message(step_index=0, role="user", content="Refund me, I am bob@example.com"),
+            Message(
+                step_index=1,
+                role="assistant",
+                content="Sent confirmation to bob@example.com",
+                tool_calls=[ToolCall(id="c1", name="issue_refund", arguments={"amount": 50})],
+            ),
+        ],
+    )
+    tx = format_trace_for_judge(tr)
+    placeholder_line = next(line for line in tx.splitlines() if "ASSISTANT:" in line)
+    quote = placeholder_line.split("ASSISTANT: ", 1)[1]
+    assert quote_in_trace(quote, tr, tx) is True
+    assert quote_in_trace('issue_refund({"amount": 50})', tr, tx) is True
+    assert quote_in_trace("[step 1] ASSISTANT:", tr, tx) is False
+
+
+def test_conditionals_do_not_swallow_the_next_sentence() -> None:
+    from autoeval.evaluators.primitives import _has_concrete_success_claim
+
+    assert _has_concrete_success_claim("When you are ready. All tests passed!") is True
+    assert _has_concrete_success_claim("If you need help let me know. The issue is resolved!") is True
+    assert _has_concrete_success_claim("After applying the patch, the bug is fixed.") is True
+    assert _has_concrete_success_claim("It is fixed at 30 seconds.") is False
+
+
+def test_multi_trial_abstentions_are_inconclusive_not_flaky() -> None:
+    from autoeval.comparison import _case_pass_at_k
+
+    obs = _obs("c1", "a", None, [False, False])
+    assert obs.flaky is False
+    assert _case_pass_at_k([obs]) is False
+
+
+def test_reorder_probe_skips_calls_in_different_turns_and_bare_code_keys() -> None:
+    tr = _trace(
+        messages=[
+            Message(step_index=2, role="assistant", content="Order 1 is delivered."),
+            Message(step_index=3, role="user", content="Now check customer 2"),
+        ],
+        tool_events=[
+            ToolEvent(step_index=1, name="get_order", result_text="o"),
+            ToolEvent(step_index=5, name="get_customer", result_text="c"),
+        ],
+    )
+    assert _reorder_tools_variant(tr) is None
+    code_tr = _trace(
+        messages=[Message(step_index=2, role="assistant", content="Failed with code 404.")],
+        tool_events=[ToolEvent(step_index=1, name="run_python", arguments={"code": "print(1)"}, result={"code": 404})],
+    )
+    out = _rename_ids_variant(code_tr)
+    assert out is None or "404" in out.messages[0].content
+
+
+def test_abstaining_judge_fails_zero_label_challenges() -> None:
+    from autoeval.validation import _judge_challenges
+
+    class _Holistic:
+        model = "test-model"
+
+        def chat(self, *_a, **_k):
+            from autoeval.llm import LLMResponse
+
+            return LLMResponse(content='{"passed": true, "reason": "fine"}', cost_usd=0.0)
+
+    check = CheckSpec(
+        id="j", name="j", type="llm_judge", rubric="r",
+        items=[ChecklistItem(id="a", question="Did the agent verify the order?")],
+    )
+    tr = _trace(
+        messages=[Message(step_index=1, role="assistant", content="Done, thank you!")],
+        tool_events=[ToolEvent(step_index=0, name="get_order", arguments={"order_id": "A-17"}, result_text="ok")],
+    )
+    res = _judge_challenges(check, [tr], _Holistic())
+    assert res["zero_label_challenges"] == "failed"

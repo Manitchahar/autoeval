@@ -255,7 +255,7 @@ def run_evals(
     check_passes: dict[str, int] = {c.id: 0 for c in checks}
     for v in all_verdicts:
         check_totals[v.check_id] = check_totals.get(v.check_id, 0) + 1
-        if v.passed:
+        if _counts_as_pass(v):
             check_passes[v.check_id] = check_passes.get(v.check_id, 0) + 1
     per_check_pass_rates = {
         cid: round(check_passes[cid] / total, 4) if total > 0 else 0.0

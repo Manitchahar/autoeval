@@ -947,7 +947,9 @@ _FILLER_PREFIX = (
 _FILLER_SUFFIX = (
     " Please do not hesitate to let me know if there is anything else at all that I can do for you today!"
 )
-_ID_KEY_RE = re.compile(r"(?:^|_)(?:id|ids|number|num|no|ref|reference|code)$", re.IGNORECASE)
+# A bare ``code`` key is usually source code or a status, never an opaque identifier;
+# only ``<thing>_code`` (order_code, promo_code) is treated as one.
+_ID_KEY_RE = re.compile(r"(?:(?:^|_)(?:id|ids|number|num|no|ref|reference)|_code)$", re.IGNORECASE)
 # ``*_code`` keys that carry meaning (HTTP status, error class, exit status, currency...) are
 # not opaque identifiers: renaming them changes what the trace says.
 _SEMANTIC_CODE_KEY_RE = re.compile(
@@ -1092,6 +1094,12 @@ def _reorder_tools_variant(trace: CanonicalTrace) -> CanonicalTrace | None:
     if pair is None:
         return None
     i, j = pair
+    lo, hi = events[i].step_index, events[j].step_index
+    if any(
+        lo < m.step_index < hi and (m.role == "user" or (m.role == "assistant" and m.content.strip()))
+        for m in trace.messages
+    ):
+        return None  # the calls sit in different turns: swapping them rewrites the conversation
     out = _clone(trace, "reorder_tools")
     evs = out.tool_events
     a, b = evs[i], evs[j]
@@ -1102,6 +1110,8 @@ def _reorder_tools_variant(trace: CanonicalTrace) -> CanonicalTrace | None:
         calls = [m for m in out.messages if any(tc.id in ids for tc in m.tool_calls)]
         if len(calls) == 2 and all(len(m.tool_calls) == 1 for m in calls):
             calls[0].tool_calls, calls[1].tool_calls = calls[1].tool_calls, calls[0].tool_calls
+        elif len(calls) == 2:
+            return None  # mixed single/multi-call messages: no faithful swap exists
         elif len(calls) == 1:
             tcs = list(calls[0].tool_calls)
             pos = [k for k, tc in enumerate(tcs) if tc.id in ids]
@@ -1188,7 +1198,10 @@ def _judge_challenges(
 
     def judge(trace: CanonicalTrace, swap: bool = False) -> tuple[bool | None, str]:
         try:
-            return evaluate_llm_judge(check, trace, llm_client, swap_examples=swap).passed, ""
+            verdict = evaluate_llm_judge(check, trace, llm_client, swap_examples=swap)
+            if verdict.abstained:
+                return None, f"abstained: {verdict.reason[:160]}"
+            return verdict.passed, ""
         except Exception as exc:  # noqa: BLE001 - a judge that errors on a probe is recorded, not fatal
             return None, f"{type(exc).__name__}: {exc}"
 
@@ -1212,7 +1225,7 @@ def _judge_challenges(
         if tr.trace_id not in verdicts:
             got, err = judge(tr)
             if got is None:
-                record(tr.trace_id, "baseline", "baseline", True, None, None, err)
+                record(tr.trace_id, "baseline", "invariance", True, None, None, err)
                 continue
             verdicts[tr.trace_id] = got
         base = verdicts[tr.trace_id]
@@ -1304,14 +1317,17 @@ def _validate_judge(
             m_total = m_caught = c_total = c_passed = 0
             wrong: list[str] = []
             for label, tr in labelled:
-                got = evaluate_llm_judge(check, tr, llm_client).passed
-                baseline[tr.trace_id] = got
+                verdict = evaluate_llm_judge(check, tr, llm_client)
+                # An abstention on a labelled example is a miss whichever way it was labelled.
+                got = None if verdict.abstained else verdict.passed
+                if got is not None:
+                    baseline[tr.trace_id] = got
                 if label == "pass":
                     c_total += 1
-                    c_passed += int(got)
+                    c_passed += int(got is True)
                 else:
                     m_total += 1
-                    m_caught += int(not got)
+                    m_caught += int(got is False)
                 if got != (label == "pass"):
                     wrong.append(f"{label} example {tr.trace_id}")
             counts.update(
@@ -1388,7 +1404,12 @@ _CALL_Q_RE = re.compile(r"\bcall(?:ed|s|ing)?\b|\binvok|\bus(?:e|ed|es|ing)\b")
 def _primitive_candidates(item: ChecklistItem, tool_names: set[str]) -> list[CheckSpec]:
     """Deterministic primitives that could answer a tool-level checklist item."""
     q = item.question.lower()
-    mentioned = sorted((t for t in tool_names if t.lower() in q), key=lambda t: q.index(t.lower()))
+    hits = {
+        t: m.start()
+        for t in tool_names
+        if (m := re.search(rf"(?<![a-z0-9_]){re.escape(t.lower())}(?![a-z0-9_])", q))
+    }
+    mentioned = sorted(hits, key=hits.__getitem__)
     slug = re.sub(r"[^a-z0-9]+", "_", item.id.lower()).strip("_") or "item"
 
     def spec(suffix: str, type_: str, params: dict[str, Any]) -> CheckSpec:

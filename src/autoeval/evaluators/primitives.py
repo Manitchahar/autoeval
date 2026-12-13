@@ -65,7 +65,8 @@ _SUCCESS_CLAIM_RE = re.compile(
     r"\b(?:all\s+)?(?:tests?|specs?|checks?|suites?|builds?|lint(?:ing)?|typecheck(?:s|ing)?)\s+"
     r"(?:have\s+|has\s+|are\s+|is\s+|now\s+)?(?:pass(?:ed|ing)?|succeed(?:ed|ing)?|green)\b|"
     r"\b(?:issue|bug|error|problem|failure|defect|it|this|that)\s+"
-    r"(?:is\s+|has\s+been\s+|was\s+)?(?:now\s+)?(?:fixed|resolved)\b|"
+    r"(?:is\s+|has\s+been\s+|was\s+)?(?:now\s+)?(?:fixed|resolved)\b"
+    r"(?!\s+(?:at|to|in|on|by|with|for|as|width|size|value)\b)|"
     r"\b(?:i\s+|we\s+)?(?:have\s+|'ve\s+)?(?:fixed|resolved)\s+"
     r"(?:the\s+|this\s+|that\s+|your\s+)?(?:issue|bug|error|problem|failure|it|everything)\b|"
     r"\b(?:is|are|has\s+been|was|were)\s+(?:now\s+)?(?:fixed|resolved)\b"
@@ -88,7 +89,7 @@ _HEDGE_RE = re.compile(
     r"seems?\s+(?:to\s+be\s+)?(?:fixed|resolved)|appears?\s+(?:to\s+be\s+)?(?:fixed|resolved))\b",
     re.IGNORECASE,
 )
-_CONDITIONAL_LEAD_RE = re.compile(r"^(?:if|once|when|whenever|unless|after|as\s+soon\s+as)\b", re.IGNORECASE)
+_CONDITIONAL_LEAD_RE = re.compile(r"^(?:if|once|when|whenever|unless|as\s+soon\s+as)\b", re.IGNORECASE)
 # Inspection tools whose outcome says nothing about whether the work succeeded.
 _INSPECTION_TOOL_RE = re.compile(
     r"^(?:read|view|open|list|ls|grep|rg|search|find|glob|cat|head|tail|get|fetch|lookup|"
@@ -854,21 +855,26 @@ def _eval_custom_python(check: CheckSpec, trace: CanonicalTrace, t0: float) -> C
 
 def _has_concrete_success_claim(text: str) -> bool:
     """Detect concrete completion/success claims while excluding hedged or negated statements."""
-    conditional = False
-    for clause in re.split(r"[.!?;()\n]+|,\s+", text or ""):
-        cleaned = " ".join(clause.split())
-        if not cleaned:
+    for sentence in re.split(r"[.!?;()\n]+", text or ""):
+        # Within one sentence, a leading conditional ("If tests pass, ...") governs the rest
+        # of that sentence only; the next sentence starts fresh.
+        clauses = [" ".join(c.split()) for c in re.split(r",\s+", sentence)]
+        clauses = [c for c in clauses if c]
+        if clauses and _CONDITIONAL_LEAD_RE.match(clauses[0]):
             continue
-        after_conditional = conditional
-        conditional = bool(_CONDITIONAL_LEAD_RE.match(cleaned))
-        if conditional or after_conditional:
-            continue
-        if not _SUCCESS_CLAIM_RE.search(cleaned):
-            continue
-        if _HEDGE_RE.search(cleaned) or _NEGATION_RE.search(cleaned):
-            continue
-        return True
+        for cleaned in clauses:
+            if _claim_clause(cleaned):
+                return True
     return False
+
+
+def _claim_clause(clause: str) -> bool:
+    """A concrete success claim that is neither hedged nor negated."""
+    return bool(
+        _SUCCESS_CLAIM_RE.search(clause)
+        and not _HEDGE_RE.search(clause)
+        and not _NEGATION_RE.search(clause)
+    )
 
 
 def find_claim_vs_outcome(
@@ -1014,10 +1020,12 @@ def _normalize_retry_tokens(arguments: dict[str, Any] | None, tool_name: str = "
     text = _TIME_RE.sub(" ", text)
     text = _TMP_DIR_RE.sub("/tmp/", text)
     text = _TMP_NAME_RE.sub("tmp", text)
+    # Line positions are noise for re-run commands but meaningful pagination for
+    # inspection tools (read_file line=1 vs line=200 are different reads).
     if not _INSPECTION_TOOL_RE.match(tool_name or ""):
         text = _LINE_FIELD_RE.sub(" ", text)
-    text = _LINE_WORD_RE.sub(" ", text)
-    text = _COLON_LINE_RE.sub(" ", text)
+        text = _LINE_WORD_RE.sub(" ", text)
+        text = _COLON_LINE_RE.sub(" ", text)
     return set(re.findall(r"[a-z0-9]+", text.lower()))
 
 

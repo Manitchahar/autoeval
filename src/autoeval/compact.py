@@ -5,7 +5,8 @@ from autoeval.models import EvalRunSummary, ReplaySummary, ScanSummary
 
 def scan_summary(scan: ScanSummary) -> dict:
     return {
-        **scan.model_dump(mode="json", exclude={"failure_modes"}),
+        **scan.model_dump(mode="json", exclude={"failure_modes", "inspected_trace_ids"}),
+        "inspected_traces": len(scan.inspected_trace_ids),
         "mode_count": len(scan.failure_modes),
         "modes": [
             {
@@ -20,7 +21,7 @@ def scan_summary(scan: ScanSummary) -> dict:
 
 
 def run_summary(run: EvalRunSummary) -> dict:
-    failures = [v for v in run.verdicts if not v.passed]
+    failures = [v for v in run.verdicts if not v.passed or v.abstained]
     return {
         **run.model_dump(mode="json", exclude={"verdicts", "per_check_pass_rates"}),
         "failed_checks": len(failures),

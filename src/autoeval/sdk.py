@@ -287,7 +287,7 @@ class AutoEval:
             for check in case_checks:
                 votes = results[check.id]
                 abstained = next((v for v in votes if v.abstained), None)
-                flaky = len({v.passed for v in votes}) > 1
+                flaky = not abstained and len({v.passed for v in votes}) > 1
                 example = next((v for v in votes if not v.passed), votes[0])
                 reason = self.redactor.redact_text(example.reason, RedactionState())[:240]
                 missing = check.type in missing_metrics or (

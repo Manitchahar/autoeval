@@ -135,9 +135,41 @@ def _normalize(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip().lower()
 
 
+_SPAN_PATTERNS = (
+    re.compile(r"^\[system\]: (.*)$"),
+    re.compile(r"^\[step -?\d+\] [A-Z]+: (.*)$"),
+    re.compile(r"^  tool_call: (.*)$"),
+    re.compile(r"^  tool_parse_error: (.*)$"),
+)
+_EVENT_SPAN_RE = re.compile(r"^  tool_event \[step -?\d+\] (.*?) -> \[(?:OK|ERROR)\] ?(.*)$")
+
+
+def _transcript_spans(transcript: str) -> list[str]:
+    """Content spans of the judge transcript with its framing labels removed.
+
+    The judge sees redacted placeholders, ``name(args)`` calls and the system prompt, so
+    quotes of those verify; labels such as ``[step 0] USER:`` or ``[OK]`` never do.
+    """
+    spans: list[str] = []
+    for line in transcript.splitlines():
+        if line.startswith("TRACE_ID: "):
+            continue
+        event = _EVENT_SPAN_RE.match(line)
+        if event:
+            spans.extend(event.groups())
+            continue
+        for pattern in _SPAN_PATTERNS:
+            m = pattern.match(line)
+            if m:
+                spans.append(m.group(1))
+                break
+        else:
+            spans.append(line)  # continuation of a multi-line message
+    return spans
+
+
 def _trace_haystacks(trace: CanonicalTrace, transcript: str) -> list[str]:
-    del transcript  # framing like "[step 0] USER:" / "[OK]" is not trace content
-    parts: list[str] = []
+    parts: list[str] = _transcript_spans(transcript)
     for redacted in (True, False):
         for msg in trace.effective_messages(redacted=redacted):
             parts.append(msg.content)
