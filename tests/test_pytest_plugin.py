@@ -174,6 +174,8 @@ def test_pytest_plugin_options_fixture_and_inertness(pytester: pytest.Pytester, 
     )
     plain_res = pytester.runpytest(
         "-p",
+        "no:autoeval",
+        "-p",
         "autoeval.pytest_plugin",
         "-p",
         "no:asyncio",
@@ -197,6 +199,8 @@ def test_pytest_plugin_options_fixture_and_inertness(pytester: pytest.Pytester, 
         """
     )
     eval_res = pytester.runpytest(
+        "-p",
+        "no:autoeval",
         "-p",
         "autoeval.pytest_plugin",
         "-p",
@@ -222,6 +226,8 @@ def test_pytest_plugin_options_fixture_and_inertness(pytester: pytest.Pytester, 
         """
     )
     fail_res = pytester.runpytest(
+        "-p",
+        "no:autoeval",
         "-p",
         "autoeval.pytest_plugin",
         "-p",
@@ -251,6 +257,8 @@ def test_autoeval_suite_defaults_without_cli_options(pytester: pytest.Pytester) 
         """
     )
     res = pytester.runpytest(
+        "-p",
+        "no:autoeval",
         "-p",
         "autoeval.pytest_plugin",
         "-p",

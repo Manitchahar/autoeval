@@ -24,6 +24,10 @@ _DETERMINISTIC_PRIMITIVE_TYPES = {
     "max_latency_ms",
     "max_tokens",
     "no_tool_errors",
+    "claim_vs_outcome",
+    "edit_without_verify",
+    "near_duplicate_retry",
+    "tool_sequence",
 }
 
 

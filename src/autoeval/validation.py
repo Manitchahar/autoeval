@@ -33,6 +33,7 @@ from collections.abc import Callable
 from typing import Any
 
 from autoeval.calibration.stats import wilson_interval
+from autoeval.coding_agent_challenges import CODING_AGENT_CASE_BUILDERS
 from autoeval.evaluators.judge import evaluate_llm_judge
 from autoeval.evaluators.primitives import evaluate_primitive
 from autoeval.llm import LLMClient
@@ -674,6 +675,7 @@ _CASE_BUILDERS: dict[str, Callable[[CheckSpec, list[CanonicalTrace]], list[Case]
     "max_latency_ms": _cases_limit("latency", "limit_ms", 15000.0),
     "max_tokens": _cases_limit("tokens", "limit_tokens", 8192),
     "no_tool_errors": _cases_no_tool_errors,
+    **CODING_AGENT_CASE_BUILDERS,
 }
 
 

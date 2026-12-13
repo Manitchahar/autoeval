@@ -117,7 +117,13 @@ class AutoEval:
         )
         by_id = {t.trace_id: t for t in traces}
         policy_path = str(path) if path else None
-        checks = generate_checks_from_modes(scan.failure_modes, by_id, policy_path=policy_path)
+        checks = generate_checks_from_modes(
+            scan.failure_modes,
+            by_id,
+            policy_path=policy_path,
+            policy_text=text,
+            inspected_trace_ids=set(by_id) if not budget_usd else None,
+        )
         if not checks.checks and all(
             t.messages and t.messages[-1].role == "assistant" and t.messages[-1].content.strip()
             for t in traces

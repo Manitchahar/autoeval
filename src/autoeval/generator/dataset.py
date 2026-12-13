@@ -275,11 +275,30 @@ def build_regression_set(
         if not progressed:
             break
 
+    universal_types = {
+        "reference_match",
+        "max_latency_ms",
+        "max_tokens",
+        "no_tool_errors",
+        "claim_vs_outcome",
+        "edit_without_verify",
+        "near_duplicate_retry",
+    }
+    universal_ids = {
+        c.id
+        for c in checks.checks
+        if c.mode_id is None
+        or c.type in universal_types
+        or (c.type == "regex" and c.params.get("pattern") == r"\S")
+    }
     all_check_ids = [c.id for c in checks.checks]
     cases: list[RegressionCase] = []
     for idx, (tr, bucket) in enumerate(selected, start=1):
         mode_ids = trace_to_modes.get(tr.trace_id, [])
-        applicable = [c.id for c in checks.checks if c.mode_id in mode_ids] or list(all_check_ids)
+        mode_set = set(mode_ids)
+        applicable = [
+            c.id for c in checks.checks if c.mode_id in mode_set or c.id in universal_ids
+        ] or list(all_check_ids)
         expected_behavior, expected_source = _derive_expected_from_policy(
             tr, mode_ids, modes_by_id, policy_text
         )
