@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-import re
 from pathlib import Path
 
 from autoeval.models import (
@@ -29,7 +28,8 @@ def save_regression_set(reg_set: RegressionSet, path: Path) -> Path:
 
 
 def _normalize_text(text: str) -> str:
-    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]", " ", text.lower())).strip()
+    # Preserve non-Latin words, code punctuation, signed amounts and identifiers.
+    return " ".join(text.split())
 
 
 def _first_user_message(trace: CanonicalTrace) -> str:
@@ -46,8 +46,8 @@ def _last_assistant_message(trace: CanonicalTrace) -> str:
     return ""
 
 
-def _dedup_signature(trace: CanonicalTrace) -> tuple[str, tuple[str, ...]]:
-    user_norm = _normalize_text(_first_user_message(trace))
+def _dedup_signature(trace: CanonicalTrace) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    user_norm = tuple(_normalize_text(m.content) for m in trace.effective_messages() if m.role == "user")
     tool_seq = tuple(ev.name for ev in trace.effective_tool_events(redacted=True))
     return (user_norm, tool_seq)
 
@@ -84,7 +84,7 @@ def _compute_replay_step_index(trace: CanonicalTrace) -> int | None:
         ):
             # Skip pure repeated lookup retries; prefer non-lookup action step
             call_names = {tc.name for tc in msgs[idx].tool_calls}
-            if not call_names.issubset({"get_order", "check_delivery_status"}):
+            if not all(_is_lookup_tool(n) for n in call_names):
                 return idx
 
     # 3) Fallback: final assistant step following user or tool message
@@ -131,12 +131,23 @@ def _derive_expected_from_policy(
     return " | ".join(selected), "policy"
 
 
+_LOOKUP_PREFIXES = ("get_", "check_", "lookup_", "search_", "list_", "fetch_", "find_", "read_", "query_")
+_GENERIC_EDGE_WORDS: tuple[str, ...] = ("timeout", "503", "retry", "unavailable", "rate limit")
+# Explicit SnackOverflow demo profile: weather delays are the demo's documented edge case.
+_DEMO_EDGE_WORDS: tuple[str, ...] = ("rain", "weather", "storm")
+
+
+def _is_lookup_tool(name: str) -> bool:
+    return name.lower().startswith(_LOOKUP_PREFIXES)
+
+
 def _is_edge_trace(trace: CanonicalTrace) -> bool:
     msgs = trace.effective_messages(redacted=True)
     user_turns = sum(1 for m in msgs if m.role == "user")
     has_error = any(ev.is_error or ev.parse_error for ev in trace.effective_tool_events(redacted=True))
     low = " ".join(m.content.lower() for m in msgs)
-    has_edge_context = any(k in low for k in ("rain", "weather", "storm", "timeout", "503", "retry"))
+    edge_words = _GENERIC_EDGE_WORDS + (_DEMO_EDGE_WORDS if "snackoverflow" in (trace.tags or []) else ())
+    has_edge_context = any(k in low for k in edge_words)
     return has_error or user_turns >= 2 or has_edge_context or trace.metrics.total_latency_ms > 10000
 
 
@@ -183,10 +194,14 @@ def build_regression_set(
         ),
     )
 
-    seen_sigs: set[tuple[str, tuple[str, ...]]] = set()
+    seen_sigs = set()
     deduped: list[CanonicalTrace] = []
     for tr in ordered_traces:
-        sig = _dedup_signature(tr)
+        # An identical question can have both a correct and a wrong completion.
+        # Keep each recorded answer when the dataset supplies accepted references.
+        references = tuple(tr.metadata.get("expected_answers", []))
+        sig = (_dedup_signature(tr), tuple(sorted(trace_to_modes.get(tr.trace_id, []))),
+               references, _last_assistant_message(tr) if references else None)
         if sig in seen_sigs:
             continue
         seen_sigs.add(sig)
@@ -260,11 +275,35 @@ def build_regression_set(
         if not progressed:
             break
 
+    universal_types = {
+        "reference_match",
+        "max_latency_ms",
+        "max_tokens",
+        "no_tool_errors",
+        "claim_vs_outcome",
+        "edit_without_verify",
+        "near_duplicate_retry",
+    }
+    universal_ids = {
+        c.id
+        for c in checks.checks
+        if c.mode_id is None
+        or c.type in universal_types
+        or (c.type == "regex" and c.params.get("pattern") in (r"\S", r"\S+"))
+    }
     all_check_ids = [c.id for c in checks.checks]
     cases: list[RegressionCase] = []
     for idx, (tr, bucket) in enumerate(selected, start=1):
         mode_ids = trace_to_modes.get(tr.trace_id, [])
-        applicable = [c.id for c in checks.checks if c.mode_id in mode_ids] or list(all_check_ids)
+        mode_set = set(mode_ids)
+        # Cases tied to failure modes run their modes' checks plus universal invariants.
+        # Cases with no mode (happy paths) are guards against *any* new failure, so they
+        # run every check.
+        applicable = (
+            [c.id for c in checks.checks if c.mode_id in mode_set or c.id in universal_ids]
+            if mode_set
+            else []
+        ) or list(all_check_ids)
         expected_behavior, expected_source = _derive_expected_from_policy(
             tr, mode_ids, modes_by_id, policy_text
         )

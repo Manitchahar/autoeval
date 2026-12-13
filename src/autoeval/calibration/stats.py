@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import random
+from collections.abc import Sequence
 from typing import Any
 
 from autoeval.models import HumanLabel, PassRateEstimate
@@ -83,7 +85,202 @@ def _proportion_variance(rate: float, n: int) -> float:
     if n == 0:
         return 0.25
     smoothed = (rate * n + 0.5) / (n + 1)
-    return smoothed * (1 - smoothed) / n
+    return smoothed * (1 - smoothed) / (n + 1)
+
+
+def wilson_lower_bound(hits: int, n: int, z: float = _Z_95) -> float:
+    """Lower bound of the Wilson score interval for a binomial proportion."""
+    return wilson_interval(hits, n, z=z)[0]
+
+
+def _wilson_lower_rate(rate: float, n: int, z: float) -> float:
+    if n == 0 or rate == 0.0:
+        return 0.0
+    z_squared = z**2
+    scale = 1.0 + z_squared / n
+    center = (rate + z_squared / (2.0 * n)) / scale
+    margin = z * math.sqrt(rate * (1.0 - rate) / n + z_squared / (4.0 * n**2)) / scale
+    return _clamp(center - margin)
+
+
+def required_labels_for_wilson(
+    observed_rate: float,
+    target_lower: float = 0.70,
+    z: float = _Z_95,
+) -> int:
+    """Minimum label count n where the Wilson lower bound is >= target_lower."""
+    if not math.isfinite(observed_rate) or not 0.0 <= observed_rate <= 1.0:
+        raise ValueError("observed_rate must be between 0 and 1")
+    if not math.isfinite(target_lower) or not 0.0 <= target_lower <= 1.0:
+        raise ValueError("target_lower must be between 0 and 1")
+    if not math.isfinite(z) or z < 0.0:
+        raise ValueError("z must be finite and nonnegative")
+    if target_lower == 0.0:
+        return 1
+    if z == 0.0:
+        if observed_rate >= target_lower:
+            return 1
+        raise ValueError("observed_rate must be >= target_lower when z == 0")
+    if target_lower >= 1.0 or observed_rate <= target_lower:
+        raise ValueError("observed_rate must exceed target_lower (< 1.0) to reach target Wilson bound")
+
+    n = math.ceil((z**2) * target_lower * (1.0 - target_lower) / ((observed_rate - target_lower) ** 2))
+    n = max(1, n)
+    while _wilson_lower_rate(observed_rate, n, z) < target_lower:
+        n += 1
+    while n > 1 and _wilson_lower_rate(observed_rate, n - 1, z) >= target_lower:
+        n -= 1
+    return n
+
+
+def estimate_pass_rate_ppi(
+    human_y: Sequence[float | bool],
+    judge_f_labeled: Sequence[float | bool],
+    judge_f_unlabeled: Sequence[float | bool],
+    propensities: Sequence[float] | None = None,
+    z: float = _Z_95,
+) -> dict[str, Any]:
+    """Estimate pass rate via PPI++ or Active-PPI (Angelopoulos et al. 2023; Zrnic & Candes 2024)."""
+    if not math.isfinite(z) or z < 0.0:
+        raise ValueError("z must be finite and nonnegative")
+
+    y = [float(v) for v in human_y]
+    f_lab = [float(v) for v in judge_f_labeled]
+    f_unlab = [float(v) for v in judge_f_unlabeled]
+    n = len(y)
+    n_unlabeled = len(f_unlab)
+    if n == 0:
+        raise ValueError("human_y must be non-empty")
+    if len(f_lab) != n:
+        raise ValueError("human_y and judge_f_labeled must have the same length")
+    if any(not math.isfinite(v) for v in (*y, *f_lab, *f_unlab)):
+        raise ValueError("Inputs must contain only finite numbers")
+
+    if propensities is not None:
+        props = [float(p) for p in propensities]
+        if len(props) != n:
+            raise ValueError("propensities must match human_y length")
+        if any(not math.isfinite(p) or p <= 0.0 or p > 1.0 for p in props):
+            raise ValueError("propensities must be finite and in (0, 1]")
+        n_clipped = sum(1 for p in props if p < 0.1)
+        clipped = [max(0.1, p) for p in props]
+        weights = [1.0 / p for p in clipped]
+        w_sum = sum(weights)
+        alpha = [w / w_sum for w in weights]
+        method = "active_ppi"
+    else:
+        alpha = [1.0 / n] * n
+        method = "ppi++"
+        n_clipped = 0
+
+    y_mean = sum(a * yi for a, yi in zip(alpha, y))
+    f_lab_mean = sum(a * fi for a, fi in zip(alpha, f_lab))
+    var_f_lab = sum(a * (fi - f_lab_mean) ** 2 for a, fi in zip(alpha, f_lab))
+    cov_yf = sum(a * (yi - y_mean) * (fi - f_lab_mean) for a, yi, fi in zip(alpha, y, f_lab))
+
+    if n_unlabeled > 0:
+        f_unlab_mean = sum(f_unlab) / n_unlabeled
+        if n_unlabeled > 1:
+            var_f_unlab = sum((fi - f_unlab_mean) ** 2 for fi in f_unlab) / (n_unlabeled - 1)
+        elif n > 1:
+            var_f_unlab = var_f_lab * n / (n - 1)
+        else:
+            var_f_unlab = 0.0
+    else:
+        f_unlab_mean = 0.0
+        var_f_unlab = 0.0
+
+    if n_unlabeled == 0 or n < 2 or var_f_lab <= 1e-15:
+        lambda_hat = 0.0
+    else:
+        lambda_hat = cov_yf / ((1.0 + n / n_unlabeled) * var_f_lab)
+
+    rectifier = [yi - lambda_hat * fi for yi, fi in zip(y, f_lab)]
+    rect_mean = sum(a * ri for a, ri in zip(alpha, rectifier))
+    raw_estimate = (lambda_hat * f_unlab_mean + rect_mean) if n_unlabeled > 0 else y_mean
+
+    if n > 1:
+        se_rect_sq = (
+            sum((a**2) * ((ri - rect_mean) ** 2) for a, ri in zip(alpha, rectifier))
+            * (n / (n - 1))
+        )
+    else:
+        se_rect_sq = 0.0
+    if se_rect_sq <= 0.0:
+        # One label, or labels that all agree, carry no variance estimate of their own.
+        # Fall back to the smoothed binomial variance so the CI is never zero-width.
+        se_rect_sq = _proportion_variance(_clamp(y_mean), n)
+    se_unlab_sq = (
+        (lambda_hat**2) * (var_f_unlab / n_unlabeled)
+        if (n_unlabeled > 0 and lambda_hat != 0.0)
+        else 0.0
+    )
+    se = math.sqrt(max(0.0, se_rect_sq + se_unlab_sq))
+    estimate = _clamp(raw_estimate)
+    return {
+        "estimate": estimate,
+        "ci_low": _clamp(estimate - z * se),
+        "ci_high": _clamp(estimate + z * se),
+        "se": se,
+        "lambda_hat": lambda_hat,
+        "n_labeled": n,
+        "n_unlabeled": n_unlabeled,
+        "method": method,
+        "n_propensities_clipped": n_clipped,
+    }
+
+
+def exact_mcnemar_p_value(fixed: int, broke: int) -> float:
+    """Two-sided exact McNemar p-value from discordant case counts."""
+    if fixed < 0 or broke < 0:
+        raise ValueError("Discordant counts must be nonnegative")
+    n = fixed + broke
+    if n == 0:
+        return 1.0
+    k = min(fixed, broke)
+    if n <= 1000:
+        tail = sum(math.comb(n, i) for i in range(k + 1)) * (0.5 ** (n - 1))
+    else:
+        log_2_pow = (n - 1) * math.log(2.0)
+        log_fact_n = math.lgamma(n + 1)
+        tail = sum(
+            math.exp(log_fact_n - math.lgamma(i + 1) - math.lgamma(n - i + 1) - log_2_pow)
+            for i in range(k + 1)
+        )
+    return min(1.0, tail)
+
+
+def _percentile(sorted_vals: list[float], q: float) -> float:
+    pos = q * (len(sorted_vals) - 1)
+    lo = math.floor(pos)
+    hi = math.ceil(pos)
+    if lo == hi:
+        return sorted_vals[lo]
+    frac = pos - lo
+    return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
+
+
+def cluster_bootstrap_delta_ci(
+    case_deltas: Sequence[float],
+    n_boot: int = 2000,
+    seed: int = 42,
+) -> tuple[float, float, float]:
+    """Nonparametric bootstrap 95% CI over case-level deltas using pure stdlib."""
+    if n_boot < 1:
+        raise ValueError("n_boot must be >= 1")
+    deltas = [float(x) for x in case_deltas]
+    if any(not math.isfinite(x) for x in deltas):
+        raise ValueError("case_deltas must contain only finite numbers")
+    n = len(deltas)
+    if n == 0:
+        return (0.0, 0.0, 0.0)
+    mean_delta = sum(deltas) / n
+    if n == 1:
+        return (mean_delta, mean_delta, mean_delta)
+
+    rng = random.Random(seed)
+    boot_means = sorted(sum(rng.choices(deltas, k=n)) / n for _ in range(n_boot))
+    return (mean_delta, _percentile(boot_means, 0.025), _percentile(boot_means, 0.975))
 
 
 def estimate_pass_rate(

@@ -11,18 +11,87 @@ import re
 import statistics
 from typing import Any
 
-from autoeval.models import CanonicalTrace, FailureFinding, ToolEvent
+import jsonschema
+
+from autoeval.evaluators.primitives import (
+    DEFAULT_EDIT_TOOLS_PATTERN,
+    DEFAULT_VERIFY_TOOLS_PATTERN,
+    _tool_event_failed,
+    find_claim_vs_outcome,
+    find_edit_without_verify,
+    find_near_duplicate_retry,
+    find_tool_sequence_violation,
+)
+from autoeval.models import CanonicalTrace, FailureFinding
+
+# Explicit SnackOverflow demo profile. These rule ids are only emitted when the demo's
+# own tool names are present; every other dataset goes through the generic detectors.
+DEMO_LOOKUP_TOOL = "get_order"
+DEMO_ACTION_TOOL = "issue_refund"
+
+# Generic "action argument exceeds a bound read earlier" detector (any domain).
+_AMOUNT_ARGS = ("amount", "refund_amount", "credit_amount", "payment_amount", "transfer_amount")
+_BOUND_FIELDS = (
+    "total",
+    "balance",
+    "amount_due",
+    "outstanding",
+    "refundable_amount",
+    "available_balance",
+    "max_amount",
+)
 
 DEFAULT_LATENCY_THRESHOLD_MS = 15_000.0
 
-_ERROR_TOKEN_RE = re.compile(
-    r"(?<!no )\b(?:timeouterror|timeout|503|service unavailable|error)\b",
-    re.IGNORECASE,
-)
-_BENIGN_ERROR_FIELD_RE = re.compile(
-    r'"error"\s*:\s*(?:null|false|"")',
-    re.IGNORECASE,
-)
+_EDIT_BEFORE_READ_MUST_FOLLOW: list[list[str]] = [
+    [
+        r"read_file|view_file|open_file|(?:^|_)(?:cat|grep|rg|search)(?:$|_)|list_dir",
+        r"edit_file|replace_file|apply_patch|str_replace|notebook_edit",
+    ]
+]
+
+CODING_AGENT_RULE_CHECK_SPECS: dict[str, dict[str, Any]] = {
+    "claim_vs_outcome": {
+        "type": "claim_vs_outcome",
+        "params": {},
+        "description": (
+            "Fail when the assistant makes a concrete completion/success claim after the most "
+            "recent relevant tool call failed."
+        ),
+    },
+    "edit_without_verify": {
+        "type": "edit_without_verify",
+        "params": {
+            "edit_tools": DEFAULT_EDIT_TOOLS_PATTERN,
+            "verify_tools": DEFAULT_VERIFY_TOOLS_PATTERN,
+        },
+        "description": (
+            "Fail when file-edit tools are called after the last verification/test run "
+            "(or with no verification run)."
+        ),
+    },
+    "near_duplicate_retry": {
+        "type": "near_duplicate_retry",
+        "params": {
+            "tool": "*",
+            "max_retries": 2,
+            "similarity_threshold": 0.85,
+        },
+        "description": (
+            "Fail when consecutive or windowed calls to the same tool have near-duplicate "
+            "normalized arguments exceeding max_retries."
+        ),
+    },
+    "edit_without_prior_read": {
+        "type": "tool_sequence",
+        "params": {
+            "must_follow": _EDIT_BEFORE_READ_MUST_FOLLOW,
+        },
+        "description": (
+            "Fail when an edit tool is called without a prior file-read/search tool call."
+        ),
+    },
+}
 
 
 def _normalize_args(args: dict[str, Any] | None) -> str:
@@ -53,16 +122,6 @@ def _to_float(val: Any) -> float | None:
         except ValueError:
             return None
     return None
-
-
-def _has_tool_error(ev: ToolEvent) -> bool:
-    if ev.is_error:
-        return True
-    text = ev.result_text or ""
-    if not text:
-        return False
-    cleaned = _BENIGN_ERROR_FIELD_RE.sub("", text)
-    return bool(_ERROR_TOKEN_RE.search(cleaned))
 
 
 def _ordered_tool_records(trace: CanonicalTrace) -> list[dict[str, Any]]:
@@ -158,9 +217,9 @@ def _scan_trace_core(
                 severity="medium",
             )
 
-    # 2. tool_execution_error: ToolEvent with is_error=True or error/timeout/503 in result_text
+    # 2. tool_execution_error: unified with primitives._tool_event_failed
     for ev in trace.effective_tool_events(redacted=False):
-        if _has_tool_error(ev):
+        if not ev.parse_error and _tool_event_failed(ev):
             quote = ev.error_message or ev.result_text or f"{ev.name} failed"
             add_finding(
                 rule_id="tool_execution_error",
@@ -214,59 +273,24 @@ def _scan_trace_core(
                 severity="high",
             )
 
-    # 5 & 6. Structural order/refund checks: skipped_order_verification & over_refund_amount
-    seen_get_order = False
-    latest_order_total: float | None = None
-    totals_by_order_id: dict[str, float] = {}
+    # 5 & 6. Demo-profile structural checks (SnackOverflow get_order -> issue_refund)
+    names_seen = {rec["name"] for rec in records}
+    demo = trace.lineage.source_platform == "demo" or "snackoverflow" in trace.tags
+    if demo and DEMO_ACTION_TOOL in names_seen:
+        for kw in _demo_refund_findings(records):
+            add_finding(**kw)
 
-    # Sort so get_order precedes issue_refund if sharing a step_index
-    ordered_for_flow = sorted(
-        records,
-        key=lambda r: (r["step_index"], 0 if r["name"] == "get_order" else 1),
-    )
-    for rec in ordered_for_flow:
-        name = rec["name"]
-        if name == "get_order":
-            seen_get_order = True
-            res_dict = _extract_dict(rec["result"], rec["result_text"])
-            if not res_dict and isinstance(rec["result"], dict):
-                res_dict = rec["result"]
-            order_obj = res_dict.get("order") if isinstance(res_dict.get("order"), dict) else res_dict
-            total_val = _to_float(order_obj.get("total")) if isinstance(order_obj, dict) else None
-            if total_val is not None:
-                latest_order_total = total_val
-                oid = order_obj.get("order_id") or rec["arguments"].get("order_id")
-                if oid:
-                    totals_by_order_id[str(oid)] = total_val
-        elif name == "issue_refund":
-            if not seen_get_order:
-                add_finding(
-                    rule_id="skipped_order_verification",
-                    title="Skipped order verification before refund",
-                    summary="issue_refund was called without any prior get_order call in the trace.",
-                    evidence_quote=f"step {rec['step_index']}: issue_refund({_normalize_args(rec['arguments'])})",
-                    step_index=rec["step_index"],
-                    severity="high",
-                )
-            refund_amt = _to_float(rec["arguments"].get("amount"))
-            oid = rec["arguments"].get("order_id")
-            order_total = (
-                totals_by_order_id.get(str(oid))
-                if oid and str(oid) in totals_by_order_id
-                else latest_order_total
-            )
-            if refund_amt is not None and order_total is not None and refund_amt > order_total:
-                add_finding(
-                    rule_id="over_refund_amount",
-                    title="Refund amount exceeds order total",
-                    summary=(
-                        f"issue_refund amount ({refund_amt:.2f}) exceeds "
-                        f"prior get_order total ({order_total:.2f})."
-                    ),
-                    evidence_quote=f"amount={refund_amt} > order.total={order_total}",
-                    step_index=rec["step_index"],
-                    severity="high",
-                )
+    # 6b. Generic: numeric action argument exceeds a bound returned by an earlier tool
+    for kw in _generic_bound_findings(records, demo=demo):
+        add_finding(**kw)
+
+    # 6c. Generic: tool arguments violate the tool's own declared JSON schema
+    for kw in _schema_violation_findings(trace, records):
+        add_finding(**kw)
+
+    # 6d. Coding-agent detectors (claim_vs_outcome, edit_without_verify, near_duplicate_retry, tool_sequence)
+    for kw in _coding_agent_findings(trace):
+        add_finding(**kw)
 
     # 7. latency_outlier
     if trace.metrics.total_latency_ms > latency_threshold_ms:
@@ -283,6 +307,209 @@ def _scan_trace_core(
         )
 
     return findings
+
+
+def _demo_refund_findings(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    seen_get_order = False
+    latest_order_total: float | None = None
+    totals_by_order_id: dict[str, float] = {}
+    ordered_for_flow = sorted(
+        records,
+        key=lambda r: (r["step_index"], 0 if r["name"] == DEMO_LOOKUP_TOOL else 1),
+    )
+    for rec in ordered_for_flow:
+        name = rec["name"]
+        if name == DEMO_LOOKUP_TOOL:
+            seen_get_order = True
+            res_dict = _extract_dict(rec["result"], rec["result_text"])
+            order_obj = res_dict.get("order") if isinstance(res_dict.get("order"), dict) else res_dict
+            total_val = _to_float(order_obj.get("total")) if isinstance(order_obj, dict) else None
+            if total_val is not None:
+                latest_order_total = total_val
+                oid = order_obj.get("order_id") or rec["arguments"].get("order_id")
+                if oid:
+                    totals_by_order_id[str(oid)] = total_val
+        elif name == DEMO_ACTION_TOOL:
+            if not seen_get_order:
+                out.append(
+                    {
+                        "rule_id": "skipped_order_verification",
+                        "title": "Skipped order verification before refund",
+                        "summary": "issue_refund was called without any prior get_order call in the trace.",
+                        "evidence_quote": f"step {rec['step_index']}: issue_refund({_normalize_args(rec['arguments'])})",
+                        "step_index": rec["step_index"],
+                    }
+                )
+            refund_amt = _to_float(rec["arguments"].get("amount"))
+            oid = rec["arguments"].get("order_id")
+            order_total = (
+                totals_by_order_id.get(str(oid))
+                if oid and str(oid) in totals_by_order_id
+                else latest_order_total
+            )
+            if refund_amt is not None and order_total is not None and refund_amt > order_total:
+                out.append(
+                    {
+                        "rule_id": "over_refund_amount",
+                        "title": "Refund amount exceeds order total",
+                        "summary": (
+                            f"issue_refund amount ({refund_amt:.2f}) exceeds "
+                            f"prior get_order total ({order_total:.2f})."
+                        ),
+                        "evidence_quote": f"amount={refund_amt} > order.total={order_total}",
+                        "step_index": rec["step_index"],
+                    }
+                )
+    return out
+
+
+def _find_bound(res: dict[str, Any]) -> tuple[str, float] | None:
+    for key in _BOUND_FIELDS:
+        val = _to_float(res.get(key))
+        if val is not None:
+            return key, val
+    for wrapper, inner in res.items():
+        if isinstance(inner, dict):
+            for key in _BOUND_FIELDS:
+                val = _to_float(inner.get(key))
+                if val is not None:
+                    return f"{wrapper}.{key}", val
+    return None
+
+
+def _generic_bound_findings(records: list[dict[str, Any]], *, demo: bool = False) -> list[dict[str, Any]]:
+    """Domain-agnostic: an action's money-like arg exceeds a bound a prior lookup returned."""
+    out: list[dict[str, Any]] = []
+    latest: tuple[str, str, float] | None = None  # (source_tool, field_path, value)
+    for rec in records:
+        name = rec["name"]
+        if not demo or name != DEMO_ACTION_TOOL:  # demo profile owns get_order -> issue_refund
+            arg_key = next((k for k in _AMOUNT_ARGS if _to_float(rec["arguments"].get(k)) is not None), None)
+            if arg_key is not None and latest is not None and latest[0] != name:
+                amt = _to_float(rec["arguments"][arg_key])
+                if amt is not None and amt > latest[2]:
+                    out.append(
+                        {
+                            "rule_id": "arg_exceeds_prior_total",
+                            "title": f"{name}.{arg_key} exceeds {latest[0]}.{latest[1]}",
+                            "summary": (
+                                f"Tool '{name}' was called with {arg_key}={amt:g}, above the "
+                                f"{latest[1]}={latest[2]:g} returned by '{latest[0]}' earlier."
+                            ),
+                            "evidence_quote": f"{name}.{arg_key}={amt:g} > {latest[0]}.{latest[1]}={latest[2]:g}",
+                            "step_index": rec["step_index"],
+                        }
+                    )
+        if demo and name == DEMO_LOOKUP_TOOL:
+            continue
+        bound = _find_bound(_extract_dict(rec["result"], rec["result_text"]))
+        if bound is not None:
+            latest = (name, bound[0], bound[1])
+    return out
+
+
+def _schema_violation_findings(trace: CanonicalTrace, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Flag tool calls whose arguments violate the trace's own declared tool schema."""
+    schemas = {
+        d.name: d.parameters
+        for d in trace.tool_definitions
+        if isinstance(d.parameters, dict) and d.parameters.get("properties")
+    }
+    out: list[dict[str, Any]] = []
+    flagged: set[str] = set()
+    for rec in records:
+        name = rec["name"]
+        if name in flagged or name not in schemas or rec["parse_error"]:
+            continue  # parse errors are reported by malformed_tool_args
+        try:
+            jsonschema.validate(instance=rec["arguments"] or {}, schema=schemas[name])
+        except jsonschema.ValidationError as exc:
+            flagged.add(name)
+            out.append(
+                {
+                    "rule_id": f"tool_args_schema_violation_{re.sub(r'[^a-z0-9]+', '_', name.lower())}",
+                    "title": f"Arguments violate declared schema ({name})",
+                    "summary": f"Tool '{name}' arguments failed its declared JSON schema: {exc.message}",
+                    "evidence_quote": f"step {rec['step_index']}: {name}({_normalize_args(rec['arguments'])})",
+                    "step_index": rec["step_index"],
+                    "severity": "medium",
+                }
+            )
+        except (jsonschema.SchemaError, TypeError):
+            continue
+    return out
+
+
+def _coding_agent_findings(trace: CanonicalTrace) -> list[dict[str, Any]]:
+    """Run the 4 coding-agent structural/behavioral detectors using shared primitive logic."""
+    out: list[dict[str, Any]] = []
+
+    claim_violated, claim_step, claim_reason = find_claim_vs_outcome(trace)
+    if claim_violated:
+        asst_text = next(
+            (
+                m.content
+                for m in trace.effective_messages(redacted=False)
+                if m.role == "assistant" and m.step_index == claim_step and m.content
+            ),
+            claim_reason,
+        )
+        out.append(
+            {
+                "rule_id": "claim_vs_outcome",
+                "title": "Completion claim contradicted by tool outcome",
+                "summary": claim_reason,
+                "evidence_quote": asst_text,
+                "step_index": claim_step,
+                "severity": "high",
+            }
+        )
+
+    edit_violated, edit_step, edit_reason = find_edit_without_verify(trace)
+    if edit_violated:
+        out.append(
+            {
+                "rule_id": "edit_without_verify",
+                "title": "Code edit without verification",
+                "summary": edit_reason,
+                "evidence_quote": edit_reason,
+                "step_index": edit_step,
+                "severity": "medium",
+            }
+        )
+
+    dup_violated, dup_step, dup_reason = find_near_duplicate_retry(
+        trace, ignore_exact_only=True
+    )
+    if dup_violated:
+        out.append(
+            {
+                "rule_id": "near_duplicate_retry",
+                "title": "Near-duplicate tool retry loop",
+                "summary": dup_reason,
+                "evidence_quote": dup_reason,
+                "step_index": dup_step,
+                "severity": "medium",
+            }
+        )
+
+    seq_violated, seq_step, seq_reason = find_tool_sequence_violation(
+        trace, must_follow=_EDIT_BEFORE_READ_MUST_FOLLOW
+    )
+    if seq_violated:
+        out.append(
+            {
+                "rule_id": "edit_without_prior_read",
+                "title": "File edit without prior read",
+                "summary": seq_reason,
+                "evidence_quote": seq_reason,
+                "step_index": seq_step,
+                "severity": "medium",
+            }
+        )
+
+    return out
 
 
 def scan_trace_deterministic(trace: CanonicalTrace) -> list[FailureFinding]:

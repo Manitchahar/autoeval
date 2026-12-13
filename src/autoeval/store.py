@@ -201,6 +201,11 @@ class AutoEvalStore:
             rows = conn.execute(sql, params).fetchall()
         return [CanonicalTrace.model_validate_json(r["payload_json"]) for r in rows]
 
+    def is_demo(self) -> bool:
+        with self._connect() as conn:
+            sources = {row[0] for row in conn.execute("SELECT DISTINCT source_platform FROM traces")}
+        return sources == {"demo"}
+
     def count_traces(self) -> int:
         with self._connect() as conn:
             row = conn.execute("SELECT COUNT(*) AS c FROM traces").fetchone()

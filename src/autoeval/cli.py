@@ -8,6 +8,7 @@ import os
 import sys
 import webbrowser
 from pathlib import Path
+from typing import Annotated
 
 import typer
 from rich.console import Console
@@ -15,7 +16,9 @@ from rich.panel import Panel
 from rich.table import Table
 
 from autoeval import suite_lock
+from autoeval.agent_cli import emit, register
 from autoeval.calibration.server import run_calibration_server
+from autoeval.compact import replay_summary, run_summary, scan_summary
 from autoeval.config import AutoEvalConfig, load_config, save_config
 from autoeval.demo import generate_demo_workspace
 from autoeval.evaluators.runner import run_evals
@@ -49,6 +52,7 @@ if hasattr(sys.stdout, "reconfigure"):
     with contextlib.suppress(OSError, ValueError):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 console = Console()
+register(app)
 
 
 def _resolve_root(root: Path | None) -> Path:
@@ -86,7 +90,8 @@ def init(
     ),
     policy: Path | None = typer.Option(None, "--policy", help="Default policy/prompt markdown file"),
     yes: bool = typer.Option(False, "--yes", "-y", help="Accept detected defaults non-interactively"),
-    root: Path | None = typer.Option(None, "--root", hidden=True),
+    root: Path | None = typer.Option(None, "--root", help="Workspace directory"),
+    as_json: Annotated[bool, typer.Option("--json")] = False,
 ) -> None:
     """Detect local coding-agent harnesses and initialize `.autoeval/config.yaml`."""
     base = _resolve_root(root)
@@ -103,12 +108,13 @@ def init(
         avail = item.get("available", False)
         status = "[green]found[/green]" if avail else "[dim]not found[/dim]"
         table.add_row(str(idx), str(item["name"]), str(item.get("command") or item["name"]), status)
-    console.print(table)
+    if not as_json:
+        console.print(table)
 
     chosen = harness
     if not chosen:
         first_avail = next((d["name"] for d in detected if d.get("available")), "demo")
-        if yes:
+        if yes or as_json:
             chosen = str(first_avail)
         else:
             default_idx = next(
@@ -131,6 +137,8 @@ def init(
         cfg.policy_path = str(policy)
 
     out_path = save_config(cfg, base)
+    if as_json:
+        return emit({"config": str(out_path), "provider": chosen})
     console.print(f"[green]✓[/green] Saved config → [bold]{out_path}[/bold] (harness: [cyan]{chosen}[/cyan])")
 
 
@@ -143,7 +151,8 @@ def import_cmd(
         15, "--quiet-minutes", help="Skip Langfuse traces active within the last N minutes"
     ),
     no_redact: bool = typer.Option(False, "--no-redact", help="Disable regex PII redaction"),
-    root: Path | None = typer.Option(None, "--root", hidden=True),
+    root: Path | None = typer.Option(None, "--root", help="Workspace directory"),
+    as_json: Annotated[bool, typer.Option("--json")] = False,
 ) -> None:
     """Import traces from JSONL or Langfuse into local SQLite with PII redaction."""
     base = _resolve_root(root)
@@ -174,6 +183,8 @@ def import_cmd(
     else:
         raise typer.BadParameter(f"Unknown source '{source}'. Expected 'jsonl' or 'langfuse'.")
 
+    if as_json:
+        return emit(report.model_dump(mode="json"))
     console.print(
         f"[green]✓[/green] Imported [bold]{report.imported_count}[/bold] traces "
         f"({report.session_count} sessions) → [dim]{store.path}[/dim]"
@@ -196,7 +207,8 @@ def scan(
     max_traces: int = typer.Option(100, "--max-traces", help="Max traces to include in Pass 2"),
     harness: str | None = typer.Option(None, "--harness", help="Override harness provider for scan"),
     demo: bool = typer.Option(False, "--demo", help="Use zero-key offline DemoLLMClient"),
-    root: Path | None = typer.Option(None, "--root", hidden=True),
+    root: Path | None = typer.Option(None, "--root", help="Workspace directory"),
+    as_json: Annotated[bool, typer.Option("--json")] = False,
 ) -> None:
     """Run $0 deterministic checks + failure discovery and write an HTML scan report."""
     base = _resolve_root(root)
@@ -208,10 +220,14 @@ def scan(
 
     policy_text, _ = _read_policy_text(policy, cfg, base)
     provider = "demo" if demo else (harness or cfg.harness.provider)
-    llm_client = DemoLLMClient() if (demo or provider == "demo") else build_llm_client(cfg.api, demo=False)
+    if not math.isfinite(budget) or budget < 0:
+        raise typer.BadParameter("Use a finite nonnegative budget.")
+    if provider == "demo" and not demo and not store.is_demo():
+        budget = 0  # Unconfigured projects get offline structural discovery.
+    llm_client = build_llm_client(cfg.api, demo=demo or (provider == "demo" and store.is_demo()))
     active_harness = (
         build_harness(provider, llm_client=llm_client, timeout_seconds=cfg.harness.timeout_seconds)
-        if provider in {"claude", "codex", "agy", "copilot"}
+        if budget > 0 and provider in {"claude", "codex", "agy", "copilot"}
         else None
     )
 
@@ -225,6 +241,8 @@ def scan(
         root=base,
     )
 
+    if as_json:
+        return emit(scan_summary(summary))
     table = Table(title=f"Discovered Failure Modes ({summary.traces_scanned} traces)", show_header=True)
     table.add_column("#", width=3, style="cyan")
     table.add_column("Source", width=13)
@@ -255,12 +273,15 @@ def generate(
         None, "--max-per-mode", min=1, help="Max failure cases per failure mode (default: 20% of --max-cases)"
     ),
     yes: bool = typer.Option(False, "--yes", "-y", help="Accept all modes non-interactively"),
-    root: Path | None = typer.Option(None, "--root", hidden=True),
+    root: Path | None = typer.Option(None, "--root", help="Workspace directory"),
+    as_json: Annotated[bool, typer.Option("--json")] = False,
 ) -> None:
     """Review failure modes, answer clarifying questions, and write `checks.yaml` + `regression_set.json`."""
     base = _resolve_root(root)
     cfg = load_config(base)
     store = AutoEvalStore(root=base)
+    if (base / suite_lock.LOCK_NAME).exists():
+        raise typer.BadParameter("Generate a new version in a separate workspace. This suite is frozen.")
     latest = store.get_latest_scan()
     if not latest:
         console.print("[yellow]No scan found. Run `autoeval scan` first.[/yellow]")
@@ -271,7 +292,7 @@ def generate(
     traces_by_id = {t.trace_id: t for t in traces}
     policy_text, policy_path_str = _read_policy_text(policy, cfg, base)
 
-    if yes:
+    if yes or as_json:
         for m in modes:
             m.status = "accepted"
             store.update_failure_mode(m, latest.scan_id)
@@ -309,6 +330,8 @@ def generate(
     )
     reg_path = save_regression_set(reg_set, base / "regression_set.json")
 
+    if as_json:
+        return emit({"checks": len(checks_file.checks), "cases": len(reg_set.cases)})
     code_n = sum(1 for c in checks_file.checks if c.type != "llm_judge")
     llm_n = sum(1 for c in checks_file.checks if c.type == "llm_judge")
     console.print(
@@ -326,7 +349,7 @@ def calibrate(
     port: int = typer.Option(7777, "--port", help="Bind port"),
     demo: bool = typer.Option(False, "--demo", help="Use DemoLLMClient for judge & rubric calibration"),
     no_open: bool = typer.Option(False, "--no-open", help="Do not auto-open browser"),
-    root: Path | None = typer.Option(None, "--root", hidden=True),
+    root: Path | None = typer.Option(None, "--root", help="Workspace directory"),
 ) -> None:
     """Launch the local Blind Human Calibration UI (`localhost:7777`)."""
     base = _resolve_root(root)
@@ -347,17 +370,21 @@ def calibrate(
 
 @app.command()
 def freeze(
-    root: Path | None = typer.Option(None, "--root", hidden=True),
+    root: Path | None = typer.Option(None, "--root", help="Workspace directory"),
+    as_json: Annotated[bool, typer.Option("--json")] = False,
 ) -> None:
     """Hash `checks.yaml` + `regression_set.json` into `suite.lock` for `run --frozen`."""
     base = _resolve_root(root)
-    for warning in suite_lock.suite_warnings(base):
+    warnings = suite_lock.suite_warnings(base)
+    for warning in ([] if as_json else warnings):
         console.print(f"  [yellow]ℹ {warning}[/yellow]")
     try:
         lock = suite_lock.write_lock(base)
     except (FileNotFoundError, ValueError) as exc:
-        console.print(f"[yellow]{exc}[/yellow]")
+        emit({"status": "error", "error": str(exc)}) if as_json else console.print(str(exc), markup=False)
         raise typer.Exit(code=1) from exc
+    if as_json:
+        return emit({"lock": lock, "warnings": warnings})
     console.print(
         f"[green]✓[/green] Froze {', '.join(lock['files'])} into [bold]{base / suite_lock.LOCK_NAME}[/bold]"
     )
@@ -374,15 +401,19 @@ def run(
         False, "--frozen", help="Exit with code 1 unless the suite matches `suite.lock` (see `autoeval freeze`)"
     ),
     demo: bool = typer.Option(False, "--demo", help="Use DemoLLMClient"),
-    root: Path | None = typer.Option(None, "--root", hidden=True),
+    root: Path | None = typer.Option(None, "--root", help="Workspace directory"),
+    as_json: Annotated[bool, typer.Option("--json")] = False,
 ) -> None:
     """Evaluate Prod Random Sample and Curated Regression Set separately, with optional write-back."""
     base = _resolve_root(root)
     if fail_under is not None and not (math.isfinite(fail_under) and 0 <= fail_under <= 1):
         raise typer.BadParameter("--fail-under must be in [0, 1].")
+    problems = []
     if frozen or (base / suite_lock.LOCK_NAME).exists():
         problems = suite_lock.verify_lock(base)
-        for problem in problems:
+        if as_json and problems and frozen:
+            emit({"status": "error", "problems": problems})
+        for problem in ([] if as_json else problems):
             console.print(f"  [{'red' if frozen else 'yellow'}]{'✗' if frozen else 'ℹ'} {problem}[/]")
         if problems and frozen:
             raise typer.Exit(code=1)
@@ -390,16 +421,18 @@ def run(
     store = AutoEvalStore(root=base)
     checks_path = base / "checks.yaml"
     if not checks_path.exists():
-        console.print("[yellow]checks.yaml not found. Run `autoeval generate` first.[/yellow]")
+        msg = "checks.yaml not found. Run autoeval generate first."
+        emit({"status": "error", "error": msg}) if as_json else console.print(msg)
         raise typer.Exit(code=1)
 
     checks_file = load_checks(checks_path)
     reg_path = base / "regression_set.json"
     reg_set = load_regression_set(reg_path) if reg_path.exists() else None
     if (frozen or fail_under is not None) and not (reg_set and reg_set.cases):
-        console.print("[red]A regression gate requires at least one regression case.[/red]")
+        msg = "A regression gate requires at least one regression case."
+        emit({"status": "error", "error": msg}) if as_json else console.print(msg)
         raise typer.Exit(code=1)
-    llm_client = build_llm_client(cfg.api, demo=demo or cfg.harness.provider == "demo")
+    llm_client = build_llm_client(cfg.api, demo=demo or (cfg.harness.provider == "demo" and store.is_demo()))
 
     wb_fn = None
     if write_back:
@@ -418,9 +451,15 @@ def run(
             prod_sample_size=prod_sample, write_back_fn=wb_fn,
         )
     except ValueError as exc:
-        console.print(str(exc), markup=False)
+        emit({"status": "error", "error": str(exc)}) if as_json else console.print(str(exc), markup=False)
         raise typer.Exit(code=1) from exc
 
+    failed = fail_under is not None and summary.regression_passed / summary.regression_n < fail_under
+    if as_json:
+        emit({**run_summary(summary), "warnings": problems, "threshold_failed": failed})
+        if failed:
+            raise typer.Exit(code=1)
+        return
     if summary.prod_pass_rate:
         est = summary.prod_pass_rate
         label = "bias-corrected" if est.is_bias_corrected else "raw Wilson"
@@ -445,7 +484,7 @@ def run(
             f"  [green]✓[/green] Wrote [bold]{summary.written_back_count}[/bold] idempotent scores to Langfuse"
         )
 
-    if fail_under is not None and summary.regression_passed / summary.regression_n < fail_under:
+    if failed:
         console.print(
             f"[red]✗ Regression pass rate {summary.regression_pass_rate:.1%} is below threshold {fail_under:.1%}[/red]"
         )
@@ -459,8 +498,14 @@ def replay(
     model: str | None = typer.Option(None, "--model", help="Candidate model override"),
     trace: str | None = typer.Option(None, "--trace", help="Replay only a single trace_id"),
     k: int = typer.Option(3, "--k", min=1, max=20, help="Number of trials per case"),
+    allow_unlocked: bool = typer.Option(
+        False,
+        "--allow-unlocked",
+        help="Allow replay even when suite.lock verification fails",
+    ),
     demo: bool = typer.Option(False, "--demo", help="Use DemoLLMClient"),
-    root: Path | None = typer.Option(None, "--root", hidden=True),
+    root: Path | None = typer.Option(None, "--root", help="Workspace directory"),
+    as_json: Annotated[bool, typer.Option("--json")] = False,
 ) -> None:
     """Replay step k with exact recorded history + tool outputs under a new prompt or model."""
     if not step:
@@ -468,6 +513,18 @@ def replay(
         raise typer.Exit(code=1)
 
     base = _resolve_root(root)
+    if not allow_unlocked and (base / suite_lock.LOCK_NAME).exists():
+        problems = suite_lock.verify_lock(base)
+        if problems:
+            if as_json:
+                emit({"status": "error", "problems": problems})
+            else:
+                for problem in problems:
+                    console.print(f"  [red]✗ {problem}[/red]")
+                console.print(
+                    "[red]Suite lock verification failed. Pass --allow-unlocked to override.[/red]"
+                )
+            raise typer.Exit(code=1)
     cfg = load_config(base)
     store = AutoEvalStore(root=base)
     checks_file = load_checks(base / "checks.yaml")
@@ -501,7 +558,7 @@ def replay(
         new_prompt_text = resolved.read_text(encoding="utf-8")
         prompt_source = str(prompt)
 
-    llm_client = build_llm_client(cfg.api, demo=demo or cfg.harness.provider == "demo")
+    llm_client = build_llm_client(cfg.api, demo=demo or (cfg.harness.provider == "demo" and store.is_demo()))
     summary = run_step_replay(
         store,
         reg_set,
@@ -513,6 +570,8 @@ def replay(
         k_trials=k,
     )
 
+    if as_json:
+        return emit(replay_summary(summary))
     delta = (summary.new_pass_rate - summary.baseline_pass_rate) * 100.0
     sign = "+" if delta >= 0 else ""
     case_word = "case" if summary.eligible_cases == 1 else "cases"
@@ -565,12 +624,15 @@ def replay(
 
 @app.command("init-guide")
 def init_guide(
-    root: Path | None = typer.Option(None, "--root", hidden=True),
+    root: Path | None = typer.Option(None, "--root", help="Workspace directory"),
+    as_json: Annotated[bool, typer.Option("--json")] = False,
 ) -> None:
     """Generate a tailored `evals.md` instruction file for Claude Code / Cursor / Codex."""
     base = _resolve_root(root)
     cfg = load_config(base)
     out = generate_evals_guide(base, cfg=cfg)
+    if as_json:
+        return emit({"guide": str(out)})
     console.print(f"[green]✓[/green] Generated coding-agent guide → [bold]{out}[/bold]")
 
 
@@ -583,10 +645,25 @@ def mcp() -> None:
 @app.command()
 def demo(
     count: int = typer.Option(60, "--count", help="Number of synthetic traces to generate"),
-    root: Path | None = typer.Option(None, "--root", hidden=True),
+    root: Path | None = typer.Option(None, "--root", help="Workspace directory"),
+    as_json: Annotated[bool, typer.Option("--json")] = False,
 ) -> None:
     """60-second zero-key demo: generate 60 SnackOverflow traces (6 planted bugs) and run full loop."""
     base = _resolve_root(root)
+    if any((base / f).exists() for f in ("suite.lock", "checks.yaml", "regression_set.json", "policy.md", "snackoverflow_traces.jsonl",
+                                             "prompt_v2.txt", "evals.md", ".autoeval/config.yaml")) or AutoEvalStore(root=base).count_traces():
+        raise typer.BadParameter("Run the demo in an empty workspace using --root.")
+    if as_json:
+        with console.capture():
+            _demo(base, count)
+        store = AutoEvalStore(root=base)
+        return emit({"scan": scan_summary(store.get_latest_scan()),
+                     "run": run_summary(store.get_latest_eval_run()),
+                     "replay": replay_summary(store.get_latest_replay_run())})
+    _demo(base, count)
+
+
+def _demo(base: Path, count: int):
     console.print(Panel.fit("Running zero-key SnackOverflow planted-bug demo", title="autoeval demo"))
 
     paths = generate_demo_workspace(base, count=count)

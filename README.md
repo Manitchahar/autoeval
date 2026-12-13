@@ -1,263 +1,114 @@
-# autoeval
+# AutoEval
 
-**Turn your real AI agent traces into calibrated evals — without writing DeepEval boilerplate or fake staging mocks.**
+**Turn agent traces into regression tests. Let your coding agent run them on its own changes.**
 
-`autoeval` is a local-first, open-source evaluation engine that sits directly on top of the logs you already have (**Langfuse**, **JSONL**, or OpenTelemetry-aligned traces). It scans your traces to find real bugs, writes checks for you, gives you a keyboard-first blind review UI to verify your AI judge, and lets you replay prompt or model fixes before shipping.
+A ticket router gets better at recognizing invoice requests. Its score goes up, but it now sends “Change my invoice address” to billing instead of account support. AutoEval compares every check on every case, so the new failure blocks the change.
 
-![autoeval Scan Report](assets/screenshots/scan_report_demo.png)
+![A change passes seven of eight tickets but introduces a new failure](assets/screenshots/ticket-regression.png)
 
----
+## Try it locally
 
-## What Problem Does This Solve? (Plain English)
+Use Python 3.11 or newer. From this checkout, in a virtual environment, run
 
-Most teams skip AI evals for three reasons:
-1. **Too much plumbing** — wiring `LLMTestCase` wrappers, maintaining brittle spreadsheets, and mocking databases just to run one test.
-2. **Untrusted LLM judges** — an uncalibrated LLM judge can silently miss half your real failures and still report "92% pass rate."
-3. **No safe way to test prompt fixes** — changing a prompt fixes one bug and quietly breaks three others.
-
-`autoeval` replaces that entire mess with one local CLI workflow stored in plain SQLite + git-friendly YAML/JSON files.
-
----
-
-## Try It in 30 Seconds (Zero API Keys Required)
-
-Install `autoeval` and run the built-in 60-trace demo (a food-delivery support agent with 6 deliberately planted bugs):
-
-```bash
-git clone https://github.com/Manitchahar/autoeval.git
-cd autoeval
-python -m venv .venv
-
-# Windows (PowerShell):
-.\.venv\Scripts\Activate.ps1
-# macOS / Linux:
-# source .venv/bin/activate
-
-pip install -e .
-
-# 1. Run the full offline demo (import -> scan -> generate -> eval -> replay)
-autoeval demo
-
-# 2. Open the local Blind Calibration UI at http://127.0.0.1:7777
-autoeval calibrate --demo
+```sh
+python -m pip install -e .
+python examples/agent_loop.py
 ```
 
-Open the generated HTML scan report (`.autoeval/reports/scan_latest.html`) in your browser to inspect every discovered failure mode, redacted trace excerpt, and one-click replay command.
-
----
-
-## Quick Cheat Sheet: When to Run What
-
-Not sure which command to run? Use this table:
-
-| What you want to do | Command to run | When to use it |
-|---|---|---|
-| **See how it works first** | `autoeval demo` | First 60 seconds, no API keys needed |
-| **Set up your project & LLM provider** | `autoeval init` | Once per project |
-| **Pull traces from Langfuse or JSONL** | `autoeval import ...` | Whenever you have new production traces |
-| **Find out how your agent is failing** | `autoeval scan` | After importing traces (or weekly to catch new bugs) |
-| **Turn discovered bugs into tests** | `autoeval generate` | Right after reviewing your Scan Report |
-| **Check if your AI judge is accurate** | `autoeval calibrate` | Whenever you add or edit an LLM judge check |
-| **Check prod health or gate a CI build** | `autoeval run` | Nightly, on PRs, or before a release |
-| **Test a new prompt or model safely** | `autoeval replay --step ...` | Before shipping any prompt or model change |
-| **Let Claude Code / Codex run evals** | `autoeval mcp` | Connect as a local MCP server in your coding agent |
-
----
-
-## Beginner Step-by-Step Guide
-
-Follow these 7 steps in order the first time you set up `autoeval` on your own AI agent.
-
-### Step 1: Initialize your workspace
-
-```bash
-autoeval init
-```
-
-- **When to run:** Once, inside your project folder.
-- **What it asks:** Which LLM backend to use for scanning, judging, and replaying:
-  - **Direct API** (OpenAI, OpenRouter, Gemini OpenAI-compatible endpoint, or local Ollama), or
-  - **Your local coding agent** (`claude`, `codex`, `agy`, or `copilot`).
-- **Tip:** Set your API key in your shell before running Step 3+:
-  ```bash
-  # Example (OpenAI):
-  export OPENAI_API_KEY="sk-..."
-
-  # Example (OpenRouter — works with free & paid models):
-  export OPENROUTER_API_KEY="sk-or-v1-..."
-  ```
-
----
-
-### Step 2: Import your real traces
-
-**Option A — From a local JSONL file** (supports OpenAI messages, OTel-style traces, and Hermes `<tool_call>` XML):
-```bash
-autoeval import --source jsonl --path examples/hermes_real_traces.jsonl
-```
-
-**Option B — Directly from Langfuse** (cursor-paginated, never pulls still-running sessions):
-```bash
-export LANGFUSE_PUBLIC_KEY="pk-lf-..."
-export LANGFUSE_SECRET_KEY="sk-lf-..."
-export LANGFUSE_HOST="https://cloud.langfuse.com"
-
-autoeval import --source langfuse --last 7d --quiet-minutes 15
-```
-
-- **What happens:**
-  1. Traces are normalized into a local SQLite database (`.autoeval/autoeval.db`).
-  2. **Automatic PII Redaction:** emails, phone numbers, and Luhn-valid credit cards are replaced with consistent per-trace placeholders (`<EMAIL_1>`, `<PHONE_1>`, `<CARD_1>`) *before* anything ever touches an LLM.
-  3. **Capability Report:** `autoeval` tells you how many traces have saved `tool_definitions` and are `replayable` vs `eval-only`.
-
----
-
-### Step 3: Scan traces to discover real failure modes
-
-```bash
-autoeval scan --policy policy.md --budget 1.50
-```
-*(Don't have a `policy.md` yet? Just run `autoeval scan` — the policy file is optional.)*
-
-- **What happens:**
-  - **Pass 1 ($0, instant):** Runs deterministic Python detectors across **every** trace (tool timeouts/5xx errors, retry loops, empty replies, malformed tool JSON, unverified side effects).
-  - **Pass 2 (budget-capped LLM):** Reads a stratified sample of redacted traces, discovers semantic/policy failures, and clusters everything into ranked **Failure Modes**.
-- **Output:** Writes a self-contained static HTML workbench at `.autoeval/reports/scan_latest.html` showing:
-  - Ranked failure modes with severity and share of traces (`J`/`K` to navigate).
-  - Redacted trace excerpts highlighting exact errors right above bad replies.
-  - Copyable per-trace replay commands (`autoeval replay --step --trace <id>`).
-
----
-
-### Step 4: Generate checks & a regression dataset
-
-```bash
-autoeval generate --policy policy.md
-# Or accept all discovered modes automatically:
-autoeval generate --yes
-```
-
-- **When to run:** Right after you inspect the Scan Report in Step 3.
-- **What happens:**
-  1. Prompts you to **[A]ccept**, **[R]ename**, or **[D]rop** each discovered failure mode (plus 2–3 quick clarifying questions for LLM judges so edge cases are crystal clear).
-  2. Writes **`checks.yaml`** — uses fast **$0 safe YAML code checks** (`tool_called`, `max_tool_retries`, `regex`, etc.) wherever possible, and binary Pass/Fail LLM judges only where judgment is actually needed.
-  3. Writes **`regression_set.json`** — a balanced set of failing, edge-case, and passing traces pinned to their exact decision step for replay.
-
----
-
-### Step 5: Calibrate your AI judge (5-minute Blind Review)
-
-```bash
-autoeval calibrate
-```
-
-Open `http://127.0.0.1:7777` in your browser.
-
-- **Why this matters:** Never trust an LLM judge blindly. In **Blind Review**, the judge's verdict is strictly hidden so you aren't anchored by what the AI thinks.
-- **How to label fast with your keyboard:**
-  - `P` — **Pass · no violation**
-  - `F` — **Fail · violation**
-  - `S` — **Skip** (ambiguous / out of scope)
-  - `T` — **Toggle tool calls** open/closed
-  - `N` — **Add a 1-line note** explaining why (these notes teach the rubric optimizer!)
-  - `R` — **View full rubric**
-  - `Z` — **Undo** last label · `[` / `]` — step through traces
-
-![Blind Calibration Review UI](assets/screenshots/blind_review.png)
-
-- **Once you label ~30 traces (with at least 5 held-out fails):**
-  Switch to the **Calibration & Stats** tab (press `2`):
-  - Your labels in `labels.jsonl` are automatically split 50/50 into **Tune** and **Held-Out**.
-  - You see your judge's real **Catch Rate (TPR)**, **Pass Accuracy (TNR)**, a 2×2 **Confusion Matrix**, and a **Rogan–Gladen bias-corrected Production Pass Rate** (with honest `Inconclusive` warnings when the 95% confidence interval is too wide).
-  - Click **Calibrate (`C`)**: `autoeval` rewrites the judge rubric using *only* Tune disagreements, then proves whether it actually improved on the untouched **Held-Out** split before you save it.
-
-![Calibration & Stats UI](assets/screenshots/calibration_stats.png)
-
----
-
-### Step 6: Run evals (Prod Health + Regression Gate)
-
-```bash
-# Run both Prod sample & Regression Set:
-autoeval run
-
-# Write scores back to Langfuse (idempotent — safe to re-run):
-autoeval run --write-back
-
-# Use in CI to block bad merges:
-autoeval run --fail-under 0.85
-```
-
-- **Why two numbers?** `autoeval` **never** mixes your curated Regression Set with production traffic:
-  - **Prod Pass Rate:** Measured on a random production sample and bias-corrected using your judge's calibrated TPR/TNR ± 95% CI.
-  - **Regression Set:** Curated bugs and edge cases that must stay fixed.
-
----
-
-### Step 7: Test a prompt or model fix before shipping
-
-**Test a single broken trace you just saw in the Scan Report:**
-```bash
-autoeval replay --step --trace snack-006 --prompt prompt_v2.txt
-```
-
-**Test your entire Regression Set across `k=3` trials (to catch flakiness):**
-```bash
-autoeval replay --step --prompt prompt_v2.txt --k 3
-
-# Or compare a different model:
-autoeval replay --step --model gpt-4o --k 3
-```
-
-- **How next-step replay works:** Instead of faking multi-turn user conversations (which drift after turn 1), `autoeval` feeds your candidate prompt/model the **exact recorded history and recorded tool outputs** right up to the decision step, runs `k` trials, and reports a clean **`Fixed / Broke / Flaky`** diff.
-
----
-
-## Where Your Files Live (Git-Friendly by Design)
+The [eight-ticket example](examples/agent_loop.py) runs two Python candidates three times each, writes two standalone HTML reports to a fresh temporary directory and prints their paths. No keys or external services are needed.
 
 ```text
-your-project/
-├── checks.yaml                  # Commit to git — your code checks & calibrated judge rubrics
-├── regression_set.json          # Commit to git — balanced regression cases
-├── labels.jsonl                 # Commit to git — your human blind labels (append-only)
-├── evals.md                     # Commit to git — instructions for coding agents
-└── .autoeval/                   # Keep local (.gitignore) — SQLite autoeval.db & HTML reports
-    ├── config.yaml
-    ├── autoeval.db
-    └── reports/scan_latest.html
+v1   regression   fixed 2   broke 1
+v2   passed       fixed 2   broke 0
 ```
 
----
+The example uses existing route labels. For a second demo with tool calls, run `python -m autoeval demo --root ./snack-demo` in a fresh directory. Its agent and judge are scripted. Open `snack-demo/.autoeval/reports/scan_latest.html` to inspect a failure.
 
-## Connect to Coding Agents (MCP Server)
+![Scan report from the offline tool-calling demo](assets/screenshots/scan_report_demo.png)
 
-Want **Claude Code**, **Codex**, or **Cursor** to run evals and test prompt fixes automatically? Start the built-in stdio MCP server:
+## Evaluate your application
 
-```bash
-autoeval mcp
+Start with a JSONL export. AutoEval accepts chat messages, tool calls and results, or simple prompt and response pairs. Use stable, unique trace IDs. For closed-answer tasks you can supply one or more accepted answers on every row.
+
+```jsonl
+{"trace_id":"t1","prompt":"Please send my receipt","response":"sales","metadata":{"expected_answers":["billing"]}}
+{"trace_id":"t2","prompt":"Change my invoice address","response":"account","metadata":{"expected_answers":["account"]}}
 ```
 
-Exposes 4 tools: `list_failures`, `scan_traces`, `run_evals`, and `replay_step`.
+Run these commands in the application directory. Use the same `--root` for every step when the eval workspace is elsewhere.
 
----
-
-## Beginner FAQ & Troubleshooting
-
-- **Why does Calibration say `Inconclusive` and `need ≥5 held-out fails`?**
-  When your Held-Out split only has 1–4 real failures, the statistical 95% confidence interval spans almost 0–100%. Rather than showing a fake-precise number, `autoeval` warns you and gives you a **Label more fails →** button until you have enough failures to measure catch rate reliably.
-- **Why did `autoeval replay --step` skip some traces?**
-  Next-step replay needs the tool schemas (`tool_definitions`) that were active when the agent ran. Traces missing tool definitions are automatically flagged `eval-only` at import time and cleanly skipped during replay.
-- **Does `autoeval` send customer emails or credit card numbers to LLMs?**
-  No. All imported traces pass through local regex PII redaction (`RegexRedactor` with Luhn card checks) before scanning, judging, or calibration. You can also swap in your own redactor via the 1-method `Redactor` protocol.
-
----
-
-## Development
-
-```bash
-pip install -e ".[dev]"
-pytest -q
-ruff check src tests
+```sh
+python -m autoeval discover --path traces.jsonl --json
+python -m autoeval validate --json
+python -m autoeval freeze
+python -m autoeval baseline --save main --json
+python -m autoeval evaluate --text-agent candidate:route --trials 3 --save patch --json
+python -m autoeval compare main patch --html diff.html --json
 ```
+
+`--text-agent candidate:route` imports your local `candidate.py` and calls `route(text)` with the last user message. Use trusted code with test adapters for side effects. The callable can return a string or a record. For file-based workflows, page through `autoeval inputs --offset 0 --limit 10 --json`, produce one output per selected ID and use `autoeval evaluate --target candidate.jsonl --save patch`. Keep candidate outputs out of the source store.
+
+- Text records use `{"trace_id":"t1","response":"billing"}`. Tool workflows require full candidate `messages` with user turns, calls, results and the final assistant decision. Include measured `latency_ms` and `usage` when the corresponding checks apply.
+- A comparison exits 1 for new failures, flaky results, missing evidence or unverified checks. Existing failures stay visible as `still_failing`. Use `autoeval explain patch case_001 --evidence --json` for a redacted excerpt of an incorrect reference answer.
+- Saved names are exclusive. Use a new name for each iteration. Comparisons require identical suite fingerprints and the same set of case, trace and check IDs.
+- `run --frozen --fail-under 0.95` checks recorded data. Use `evaluate` and `compare` to test new application behavior. Restore the original inputs in CI. The lock checks their content and the generated files. Keep the approved lock in a trusted revision.
+
+## Python API
+
+```python
+from autoeval import AutoEval
+from my_app import respond
+
+ev = AutoEval("./eval-workspace")
+ev.import_traces("traces.jsonl")   # paths are relative to the workspace
+ev.discover()
+for check in ev.validate():
+    print(check["check_id"], check["status"], check["reason"])
+
+baseline = ev.run()
+candidate = ev.evaluate(lambda request: respond(request["messages"]), trials=3)
+diff = baseline.compare(candidate)
+print(diff.summary())
+diff.assert_no_regressions()
+```
+
+The request contains the trace ID and redacted conversation through the last user turn. The candidate receives neither the final recorded answer nor the accepted labels. Reopen an existing workspace with `AutoEval(path)` and skip discovery when the suite already exists.
+
+## Coding agents
+
+[The repository skill](.agents/skills/autoeval/SKILL.md) describes the shell workflow. `python -m autoeval init-guide` also generates an application-specific `evals.md`. To use MCP, launch the stdio server in the workspace with the Python interpreter where AutoEval is installed.
+
+```json
+{"mcpServers":{"autoeval":{"command":"python","args":["-m","autoeval","mcp"]}}}
+```
+
+| Task | MCP tools |
+| --- | --- |
+| Prepare | `import_traces`, `discover`, `validate_suite` |
+| Investigate | `scan_traces`, `list_failures`, `run_evals`, `replay_step` |
+| Test a change | `baseline`, `candidate_inputs`, `evaluate_candidate`, `compare`, `explain_case` |
+
+## What the results mean
+
+Offline discovery looks for structural failures such as repeated calls, empty replies, invalid tool arguments and numeric bounds. A healthy text-only sample may yield only a nonempty-reply smoke test. Accepted answers use exact matching after case folding and whitespace normalization. Keep open-ended work separate from closed-answer suites.
+
+Validation challenges checks with controlled mutations and clean examples. It measures the behavior of each check. A successful mutation test cannot establish whether a policy is correct or how often a real agent fails. Semantic checks need independent labels. The minimum calibration rule requires five held-out passes and five held-out failures with at least 80% accuracy in each class. Small samples carry substantial uncertainty.
+
+Discovery uses no network by default. To add semantic discovery, configure a model in `.autoeval/config.yaml` and supply a positive `--budget` and a policy file. Cost estimates are approximate. [The detailed guide](docs/guide.md) covers Langfuse, agent harnesses, blind calibration and next-step replay. Replay scores one recorded decision without executing tools. Full application runs use your code.
+
+The local SQLite store retains raw data. Keep `.autoeval/` and raw exports private. Regex redaction is best effort. Review generated checks, examples, labels and reports before sharing them. Remote model calls and configured agent harnesses can transmit content. Only run trusted workspaces with custom Python checks.
+
+## Reproduce the tests
+
+```sh
+python -m pip install -e ".[dev]"
+python -m pytest -q
+python -m ruff check src tests examples/agent_loop.py benchmarks
+python benchmarks/field.py --cache .autoeval/datasets --count 164
+```
+
+[Benchmark design and results](benchmarks/README.md) explain which records were selected, which faults were introduced and what the test leaves open.
+
+On Windows machines where Application Control blocks the native module in Hypothesis 6.173.2, the test suite also runs with `python -m pip install hypothesis==6.124.7`. This only affects development tests.
 
 MIT License.

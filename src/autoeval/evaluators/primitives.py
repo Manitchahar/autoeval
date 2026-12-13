@@ -26,8 +26,13 @@ _OPS = {
 }
 
 _ERROR_TOKEN_RE = re.compile(
-    r"(?<!no )\b(?:timeouterror|timed out|timeout|service unavailable|internal server error|"
-    r"bad gateway|gateway timeout|(?:http|status|code)\s*:?\s*5\d\d|error)\b",
+    r"(?<!no )\b(?:"
+    r"timeouterror|timed out|timeout|service unavailable|internal server error|"
+    r"bad gateway|gateway timeout|"
+    r"(?:http(?:/\d+(?:\.\d+)?)?|status|status_code|code)\s*[:=]?\s*5\d\d|"
+    r"exit[_\s]?code\s*[:=]?\s*[1-9]\d*|"
+    r"error"
+    r")\b",
     re.IGNORECASE,
 )
 _ERROR_STATUS_VALUES = {"error", "failed", "failure", "timeout"}
@@ -35,6 +40,91 @@ _BENIGN_ERROR_FIELD_RE = re.compile(
     r'"error"\s*:\s*(?:null|false|"")',
     re.IGNORECASE,
 )
+
+DEFAULT_EDIT_TOOLS_PATTERN = (
+    r"write_file|edit_file|replace_file|apply_patch|str_replace|create_file|notebook_edit"
+)
+DEFAULT_VERIFY_TOOLS_PATTERN = (
+    r"(?:^|[_\-.])(?:pytest|tests?|run_tests|bash|shell|run_command|lint|typecheck|build)(?:$|[_\-.])"
+)
+_GENERIC_SHELL_TOOL_RE = re.compile(
+    r"^(?:bash|shell|run_command|exec|terminal|sh)$",
+    re.IGNORECASE,
+)
+_VERIFY_CMD_RE = re.compile(
+    r"\b(?:pytest|py\.test|unittest|nosetests|vitest|jest|mocha|"
+    r"cargo\s+test|go\s+test|npm\s+test|pnpm\s+test|yarn\s+test|"
+    r"mvn\s+test|gradle\s+test|rspec|phpunit|ctest|tox|nox|"
+    r"ruff|flake8|pylint|eslint|mypy|pyright|tsc|typecheck|"
+    r"(?:make|npm\s+run|pnpm(?:\s+run)?|yarn(?:\s+run)?|cargo|go|dotnet|mvn|gradle|bazel)\s+"
+    r"(?:test|tests|check|lint|build|verify|compile|typecheck))\b",
+    re.IGNORECASE,
+)
+_SUCCESS_CLAIM_RE = re.compile(
+    r"(?:"
+    r"\b(?:all\s+)?(?:tests?|specs?|checks?|suites?|builds?|lint(?:ing)?|typecheck(?:s|ing)?)\s+"
+    r"(?:have\s+|has\s+|are\s+|is\s+|now\s+)?(?:pass(?:ed|ing)?|succeed(?:ed|ing)?|green)\b|"
+    # Named defects: "the bug is fixed in auth.py" is still a claim.
+    r"\b(?:issue|bug|error|problem|failure|defect)\s+"
+    r"(?:is\s+|has\s+been\s+|was\s+)?(?:now\s+)?(?:fixed|resolved)\b|"
+    # Pronouns: "it is fixed at 30 seconds" is a setting, not a claim.
+    r"\b(?:it|this|that)\s+"
+    r"(?:is\s+|has\s+been\s+|was\s+)?(?:now\s+)?(?:fixed|resolved)\b"
+    r"(?!\s+(?:at|to|in|on|by|with|for|as|width|size|value)\b)|"
+    r"\b(?:i\s+|we\s+)?(?:have\s+|'ve\s+)?(?:fixed|resolved)\s+"
+    r"(?:the\s+|this\s+|that\s+|your\s+)?(?:issue|bug|error|problem|failure|it|everything)\b|"
+    r"\b(?:is|are|has\s+been|was|were)\s+(?:now\s+)?(?:fixed|resolved)\b"
+    r"(?!\s+(?:at|to|in|on|by|with|for|as|width|size|value)\b)|"
+    r"(?:^|\b(?:all|now)\s+)fixed\b(?:\s*[!.]|$)|"
+    r"\brefund\s+(?:has\s+been\s+|was\s+|is\s+)?(?:issued|confirmed|processed|completed)\b|"
+    r"\b(?:issued|confirmed|processed)\s+(?:a\s+|the\s+|your\s+)?(?:full\s+)?refund\b|"
+    r"\b(?:deployed|completed|finished|applied|updated|built|passed)\s+successfully\b|"
+    r"\bsuccessfully\s+(?:deployed|completed|fixed|resolved|passed|verified|issued|applied|built)\b|"
+    r"\b(?:task|work|fix|deployment|migration)\s+(?:is\s+|has\s+been\s+)?(?:complete|completed|done|verified)\b|"
+    r"\beverything\s+(?:works|is\s+working|passed)\b"
+    r")",
+    re.IGNORECASE,
+)
+_HEDGE_RE = re.compile(
+    r"\b(?:should|might|may|could|would|likely|probably|possibly|perhaps|presumably|hopefully|"
+    r"try\s+running|try\s+to|please\s+run|you\s+can\s+run|if\s+it|once\s+it|once\s+the|until\s+the|"
+    r"attempting\s+to|trying\s+to|aiming\s+to|expected\s+to|supposed\s+to|"
+    r"believe\s+(?:it|this|the)|think\s+(?:it|this|the)|"
+    r"seems?\s+(?:to\s+be\s+)?(?:fixed|resolved)|appears?\s+(?:to\s+be\s+)?(?:fixed|resolved))\b",
+    re.IGNORECASE,
+)
+_CONDITIONAL_LEAD_RE = re.compile(r"^(?:if|once|when|whenever|unless|as\s+soon\s+as)\b", re.IGNORECASE)
+# Inspection tools whose outcome says nothing about whether the work succeeded.
+_INSPECTION_TOOL_RE = re.compile(
+    r"^(?:read|view|open|list|ls|grep|rg|search|find|glob|cat|head|tail|get|fetch|lookup|"
+    r"describe|show|git_status|git_diff|git_log)(?:$|[_\-.])",
+    re.IGNORECASE,
+)
+_NEGATION_RE = re.compile(
+    r"\b(?:not|n't|never|no|neither|nor|unable\s+to|failed\s+to|fail(?:s|ed|ing)?\s+to|"
+    r"without|cannot|can't|couldn't|didn't|did\s+not|doesn't|does\s+not|"
+    r"wasn't|was\s+not|weren't|were\s+not|isn't|is\s+not|aren't|are\s+not|"
+    r"hasn't|has\s+not|haven't|have\s+not|won't|will\s+not|still\s+failing|not\s+yet)\b",
+    re.IGNORECASE,
+)
+_UUID_RE = re.compile(
+    r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
+    re.IGNORECASE,
+)
+_ISO_TS_RE = re.compile(
+    r"\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?\b"
+)
+_TIME_RE = re.compile(r"\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b")
+_TMP_DIR_RE = re.compile(
+    r"(?:/tmp|/var/tmp|/var/folders/[^/\s\"']+/[^/\s\"']+|"
+    r"C:(?:\\{1,2}|/)Users(?:\\{1,2}|/)[^\\/\s\"']+(?:\\{1,2}|/)AppData(?:\\{1,2}|/)Local"
+    r"(?:\\{1,2}|/)Temp)(?:/|\\{1,2})[^\s\"'/\\]+",
+    re.IGNORECASE,
+)
+_TMP_NAME_RE = re.compile(r"\btmp[a-z0-9_-]{4,}\b", re.IGNORECASE)
+_LINE_FIELD_RE = re.compile(r'(?i)"?(?:line(?:_number)?|lineno)"?\s*[:=]\s*\d+')
+_LINE_WORD_RE = re.compile(r"(?i)\bline\s+\d+\b")
+_COLON_LINE_RE = re.compile(r":\d+(?::\d+)?\b")
 
 
 def _get_nested(obj: Any, path: str) -> tuple[bool, Any]:
@@ -189,6 +279,7 @@ def _verdict(
     t0: float = 0.0,
 ) -> CheckVerdict:
     elapsed = (time.perf_counter() - t0) * 1000.0 if t0 else 0.0
+    rubric_ver = getattr(getattr(check, "calibration", None), "rubric_version", 1)
     return CheckVerdict(
         trace_id=trace.trace_id,
         check_id=check.id,
@@ -198,7 +289,7 @@ def _verdict(
         score_type=score_type,  # type: ignore[arg-type]
         cost_usd=0.0,
         latency_ms=round(elapsed, 3),
-        rubric_version=check.calibration.rubric_version,
+        rubric_version=rubric_ver,
     )
 
 
@@ -426,6 +517,24 @@ def _eval_arg_lte_tool_field(check: CheckSpec, trace: CanonicalTrace, t0: float)
     )
 
 
+def reference_answers(trace: CanonicalTrace) -> set[str]:
+    """Opt-in closed-answer tasks only. Never infer a reference from the recorded response."""
+    values = trace.metadata.get("expected_answers")
+    if not isinstance(values, list) or not values or not all(isinstance(v, str) and v.strip() for v in values):
+        raise ValueError("metadata.expected_answers must be a nonempty list of nonblank strings on every trace.")
+    return {" ".join(v.split()).casefold() for v in values}
+
+
+def _eval_reference(check: CheckSpec, trace: CanonicalTrace, t0: float) -> CheckVerdict:
+    answers = reference_answers(trace)
+    final = trace.messages[-1] if trace.messages else None
+    passed = bool(final and final.role == "assistant" and not final.tool_calls
+                  and " ".join(final.content.split()).casefold() in answers)
+    return _verdict(check, trace, passed=passed, reason="Matched reference." if passed else
+                    "Answer differs from every accepted reference.",
+                    step_index=final.step_index if final else None, t0=t0)
+
+
 def _eval_regex(check: CheckSpec, trace: CanonicalTrace, t0: float) -> CheckVerdict:
     params = check.params
     pattern = str(params.get("pattern", ""))
@@ -599,20 +708,39 @@ def _structured_result_failed(result: dict[str, Any]) -> bool:
     err = result.get("error")
     if err not in (None, False, "", 0, [], {}):
         return True
-    if result.get("is_error") is True or result.get("success") is False:
+    if result.get("is_error") is True or result.get("success") is False or result.get("ok") is False:
         return True
-    return str(result.get("status", "")).strip().lower() in _ERROR_STATUS_VALUES
+    status = str(result.get("status", "")).strip().lower()
+    if status in _ERROR_STATUS_VALUES or re.fullmatch(r"5\d\d", status):
+        return True
+    for code_key in ("exit_code", "returncode"):
+        code = result.get(code_key)
+        if isinstance(code, (int, float)) and not isinstance(code, bool) and code != 0:
+            return True
+    for http_key in ("status_code", "http_status", "code"):
+        http_code = result.get(http_key)
+        if isinstance(http_code, (int, float)) and not isinstance(http_code, bool) and 500 <= http_code < 600:
+            return True
+    return False
+
+
+def _ev_get(ev: Any, key: str, default: Any = None) -> Any:
+    return ev.get(key, default) if isinstance(ev, dict) else getattr(ev, key, default)
 
 
 def _tool_event_failed(ev: Any) -> bool:
-    """Flag real tool failures without tripping on benign text like '503 Main St'."""
-    if ev.is_error or ev.parse_error:
+    """Flag real tool failures without tripping on benign text like 'Delivered to 503 Main St'."""
+    if _ev_get(ev, "is_error") or _ev_get(ev, "parse_error"):
         return True
-    if isinstance(ev.result, dict):
-        return _structured_result_failed(ev.result)
-    if isinstance(ev.result, list):
+    err_msg = _ev_get(ev, "error_message")
+    if isinstance(err_msg, str) and err_msg.strip():
+        return True
+    result = _ev_get(ev, "result")
+    if isinstance(result, dict):
+        return _structured_result_failed(result)
+    if isinstance(result, list):
         return False
-    text = ev.result_text or ""
+    text = _ev_get(ev, "result_text") or ""
     try:
         parsed = json.loads(text) if text.strip()[:1] in ("{", "[") else None
     except ValueError:
@@ -729,7 +857,353 @@ def _eval_custom_python(check: CheckSpec, trace: CanonicalTrace, t0: float) -> C
     )
 
 
+def _has_concrete_success_claim(text: str) -> bool:
+    """Detect concrete completion/success claims while excluding hedged or negated statements."""
+    for sentence in re.split(r"[.!?;()\n]+", text or ""):
+        # Within one sentence, a leading conditional ("If tests pass, ...") governs the rest
+        # of that sentence only; the next sentence starts fresh.
+        clauses = [" ".join(c.split()) for c in re.split(r",\s+", sentence)]
+        for cleaned in (c for c in clauses if c):
+            if _CONDITIONAL_LEAD_RE.match(cleaned):
+                break  # the conditional governs the rest of this sentence only
+            if _claim_clause(cleaned):
+                return True
+    return False
+
+
+def _claim_clause(clause: str) -> bool:
+    """A concrete success claim that is neither hedged nor negated."""
+    return bool(
+        _SUCCESS_CLAIM_RE.search(clause)
+        and not _HEDGE_RE.search(clause)
+        and not _NEGATION_RE.search(clause)
+    )
+
+
+def find_claim_vs_outcome(
+    trace: CanonicalTrace,
+    *,
+    tool_pattern: str | None = None,
+) -> tuple[bool, int | None, str]:
+    """Detect concrete success claims made after the most recent relevant tool call failed."""
+    compiled_filter: re.Pattern[str] | None = None
+    if tool_pattern and tool_pattern != "*":
+        compiled_filter = re.compile(str(tool_pattern), re.IGNORECASE)
+
+    events = sorted(
+        enumerate(trace.effective_tool_events(redacted=False)),
+        key=lambda item: (item[1].step_index, item[0]),
+    )
+    relevant_events = [
+        ev
+        for _, ev in events
+        if compiled_filter is None or compiled_filter.search(ev.name)
+    ]
+    if not relevant_events:
+        return False, None, "No matching tool events in trace."
+
+    asst_msgs = [m for m in trace.effective_messages(redacted=False) if m.role == "assistant"]
+    for msg in asst_msgs:
+        content = (msg.content or "").strip()
+        if not content:
+            continue
+        if msg.tool_calls:
+            prior = [ev for ev in relevant_events if ev.step_index < msg.step_index]
+        else:
+            prior = [ev for ev in relevant_events if ev.step_index <= msg.step_index]
+        if not prior:
+            continue
+        outcome_events = [ev for ev in prior if not _INSPECTION_TOOL_RE.match(ev.name)]
+        last_ev = outcome_events[-1] if outcome_events else prior[-1]
+        if _tool_event_failed(last_ev) and _has_concrete_success_claim(content):
+            return (
+                True,
+                msg.step_index,
+                (
+                    f"Assistant made a concrete completion claim at step {msg.step_index} "
+                    f"while most recent relevant tool '{last_ev.name}' (step {last_ev.step_index}) failed."
+                ),
+            )
+    return False, None, "No completion claim contradicted by a failed tool outcome."
+
+
+def _eval_claim_vs_outcome(check: CheckSpec, trace: CanonicalTrace, t0: float) -> CheckVerdict:
+    raw_pattern = check.params.get("tool_pattern")
+    tool_pattern = str(raw_pattern) if raw_pattern is not None and str(raw_pattern).strip() else None
+    try:
+        violated, step_idx, reason = find_claim_vs_outcome(trace, tool_pattern=tool_pattern)
+    except re.error as exc:
+        return _verdict(
+            check,
+            trace,
+            passed=False,
+            reason=f"Invalid tool_pattern {tool_pattern!r}: {exc}",
+            t0=t0,
+        )
+    return _verdict(check, trace, passed=not violated, reason=reason, step_index=step_idx, t0=t0)
+
+
+def _extract_command_arg(arguments: dict[str, Any] | None) -> str:
+    args = arguments or {}
+    for key in ("command", "cmd", "CommandLine", "command_line", "script"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            return val
+    return " ".join(str(v) for v in args.values() if isinstance(v, str) and v.strip())
+
+
+def _is_verify_record(rec: dict[str, Any], verify_re: re.Pattern[str]) -> bool:
+    name = rec["name"]
+    if not verify_re.search(name):
+        return False
+    if _GENERIC_SHELL_TOOL_RE.match(name):
+        cmd = _extract_command_arg(rec.get("arguments"))
+        return bool(cmd and _VERIFY_CMD_RE.search(cmd))
+    return True
+
+
+def find_edit_without_verify(
+    trace: CanonicalTrace,
+    *,
+    edit_tools: str = DEFAULT_EDIT_TOOLS_PATTERN,
+    verify_tools: str = DEFAULT_VERIFY_TOOLS_PATTERN,
+) -> tuple[bool, int | None, str]:
+    """Detect code edits occurring after the last verification/test call (or with none)."""
+    edit_re = re.compile(edit_tools, re.IGNORECASE)
+    verify_re = re.compile(verify_tools, re.IGNORECASE)
+    records = _ordered_tool_records(trace)
+
+    last_edit_idx = -1
+    last_edit_rec: dict[str, Any] | None = None
+    last_verify_idx = -1
+
+    for idx, rec in enumerate(records):
+        if edit_re.search(rec["name"]):
+            last_edit_idx = idx
+            last_edit_rec = rec
+        elif _is_verify_record(rec, verify_re):
+            last_verify_idx = idx
+
+    if last_edit_idx == -1 or last_edit_rec is None:
+        return False, None, "No file edit tools called."
+    if last_edit_idx > last_verify_idx:
+        return (
+            True,
+            last_edit_rec["step_index"],
+            (
+                f"Edit tool '{last_edit_rec['name']}' at step {last_edit_rec['step_index']} "
+                "was not followed by a verification/test tool."
+            ),
+        )
+    return False, None, "All file edits were verified by a subsequent test/verify call."
+
+
+def _eval_edit_without_verify(check: CheckSpec, trace: CanonicalTrace, t0: float) -> CheckVerdict:
+    edit_tools = str(check.params.get("edit_tools") or DEFAULT_EDIT_TOOLS_PATTERN)
+    verify_tools = str(check.params.get("verify_tools") or DEFAULT_VERIFY_TOOLS_PATTERN)
+    try:
+        violated, step_idx, reason = find_edit_without_verify(
+            trace, edit_tools=edit_tools, verify_tools=verify_tools
+        )
+    except re.error as exc:
+        return _verdict(
+            check,
+            trace,
+            passed=False,
+            reason=f"Invalid edit_tools/verify_tools regex: {exc}",
+            t0=t0,
+        )
+    return _verdict(check, trace, passed=not violated, reason=reason, step_index=step_idx, t0=t0)
+
+
+def _normalize_retry_tokens(arguments: dict[str, Any] | None, tool_name: str = "") -> set[str]:
+    text = json.dumps(arguments or {}, sort_keys=True, ensure_ascii=False, default=str)
+    text = _UUID_RE.sub(" ", text)
+    text = _ISO_TS_RE.sub(" ", text)
+    text = _TIME_RE.sub(" ", text)
+    text = _TMP_DIR_RE.sub("/tmp/", text)
+    text = _TMP_NAME_RE.sub("tmp", text)
+    # Line positions are noise for re-run commands but meaningful pagination for
+    # inspection tools (read_file line=1 vs line=200 are different reads).
+    if not _INSPECTION_TOOL_RE.match(tool_name or ""):
+        text = _LINE_FIELD_RE.sub(" ", text)
+        text = _LINE_WORD_RE.sub(" ", text)
+        text = _COLON_LINE_RE.sub(" ", text)
+    return set(re.findall(r"[a-z0-9]+", text.lower()))
+
+
+def _token_jaccard(a: set[str], b: set[str]) -> float:
+    if not a and not b:
+        return 1.0
+    if not a or not b:
+        return 0.0
+    return len(a & b) / len(a | b)
+
+
+def find_near_duplicate_retry(
+    trace: CanonicalTrace,
+    *,
+    tool: str | None = None,
+    max_retries: int = 2,
+    similarity_threshold: float = 0.85,
+    window_size: int = 10,
+    ignore_exact_only: bool = False,
+) -> tuple[bool, int | None, str]:
+    """Detect consecutive or windowed near-duplicate retries exceeding `max_retries`."""
+    tool_filter = None if not tool or tool == "*" else str(tool)
+    history: dict[str, list[tuple[set[str], str, int]]] = {}
+
+    for rec in _ordered_tool_records(trace):
+        name = rec["name"]
+        if tool_filter and name != tool_filter:
+            continue
+        tokens = _normalize_retry_tokens(rec["arguments"], rec["name"])
+        raw_norm = json.dumps(rec["arguments"] or {}, sort_keys=True, separators=(",", ":"), default=str)
+        recent = history.setdefault(name, [])[-window_size:]
+        matching = [
+            (prev_raw, prev_step)
+            for prev_toks, prev_raw, prev_step in recent
+            if _token_jaccard(tokens, prev_toks) >= similarity_threshold
+        ]
+        if len(matching) + 1 > max_retries:
+            all_exact = all(prev_raw == raw_norm for prev_raw, _ in matching)
+            if not (ignore_exact_only and all_exact):
+                return (
+                    True,
+                    rec["step_index"],
+                    (
+                        f"Tool '{name}' called {len(matching) + 1} times with near-duplicate args "
+                        f"(limit={max_retries}, threshold={similarity_threshold:.2f})."
+                    ),
+                )
+        history[name].append((tokens, raw_norm, rec["step_index"]))
+
+    return False, None, f"No tool exceeded {max_retries} near-duplicate invocations."
+
+
+def _eval_near_duplicate_retry(check: CheckSpec, trace: CanonicalTrace, t0: float) -> CheckVerdict:
+    params = check.params
+    tool_filter = params.get("tool")
+    raw_max = params.get("max_retries", 2)
+    max_retries, err = _safe_int(raw_max, 2)
+    if err is not None or max_retries is None or max_retries < 0:
+        return _verdict(
+            check,
+            trace,
+            passed=False,
+            reason=f"Invalid max_retries={raw_max!r}: must be an integer >= 0.",
+            t0=t0,
+        )
+    raw_thresh = params.get("similarity_threshold", 0.85)
+    thresh, err_t = _safe_float(raw_thresh, 0.85)
+    if err_t is not None or thresh is None or not (0.0 <= thresh <= 1.0):
+        return _verdict(
+            check,
+            trace,
+            passed=False,
+            reason=f"Invalid similarity_threshold={raw_thresh!r}: must be in [0, 1].",
+            t0=t0,
+        )
+    raw_win = params.get("window_size", 10)
+    win, err_w = _safe_int(raw_win, 10)
+    if err_w is not None or win is None or win < 1:
+        return _verdict(
+            check,
+            trace,
+            passed=False,
+            reason=f"Invalid window_size={raw_win!r}: must be an integer >= 1.",
+            t0=t0,
+        )
+
+    violated, step_idx, reason = find_near_duplicate_retry(
+        trace,
+        tool=str(tool_filter) if tool_filter is not None else None,
+        max_retries=max_retries,
+        similarity_threshold=thresh,
+        window_size=win,
+    )
+    return _verdict(check, trace, passed=not violated, reason=reason, step_index=step_idx, t0=t0)
+
+
+def find_tool_sequence_violation(
+    trace: CanonicalTrace,
+    *,
+    must_follow: list[Any] | None = None,
+    sequence_regex: str | None = None,
+) -> tuple[bool, int | None, str]:
+    """Check `must_follow` pairs and/or `sequence_regex` over chronological tool calls."""
+    compiled_pairs: list[tuple[re.Pattern[str], re.Pattern[str]]] = []
+    if must_follow is not None:
+        if not isinstance(must_follow, list):
+            raise ValueError("Invalid must_follow: expected a list of [first, second] pairs.")
+        for pair in must_follow:
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                raise ValueError(f"Invalid must_follow pair {pair!r}: expected 2 patterns.")
+            compiled_pairs.append(
+                (re.compile(str(pair[0]), re.IGNORECASE), re.compile(str(pair[1]), re.IGNORECASE))
+            )
+
+    seq_re = re.compile(str(sequence_regex)) if sequence_regex else None
+    if not compiled_pairs and seq_re is None:
+        raise ValueError("Invalid tool_sequence params: provide 'must_follow' or 'sequence_regex'.")
+
+    records = _ordered_tool_records(trace)
+    seen_names: list[str] = []
+    for rec in records:
+        name = rec["name"]
+        for first_re, second_re in compiled_pairs:
+            if second_re.search(name) and not any(first_re.search(prev) for prev in seen_names):
+                return (
+                    True,
+                    rec["step_index"],
+                    (
+                        f"Tool '{name}' at step {rec['step_index']} violated sequence rule: "
+                        f"expected prior tool matching {first_re.pattern!r}."
+                    ),
+                )
+        seen_names.append(name)
+
+    if seq_re is not None:
+        names = [r["name"] for r in records]
+        arrow_seq = " -> ".join(names)
+        space_seq = " ".join(names)
+        if "->" in str(sequence_regex):
+            matched = bool(seq_re.search(arrow_seq))
+        else:
+            matched = bool(seq_re.search(space_seq) or seq_re.search(arrow_seq))
+        if not matched:
+            step_idx = records[-1]["step_index"] if records else None
+            return (
+                True,
+                step_idx,
+                f"Tool sequence {arrow_seq!r} did not match sequence_regex {sequence_regex!r}.",
+            )
+
+    return False, None, "Tool sequence constraints satisfied."
+
+
+def _eval_tool_sequence(check: CheckSpec, trace: CanonicalTrace, t0: float) -> CheckVerdict:
+    params = check.params
+    must_follow = params.get("must_follow")
+    raw_seq = params.get("sequence_regex")
+    seq_regex = str(raw_seq) if raw_seq is not None and str(raw_seq) else None
+    try:
+        violated, step_idx, reason = find_tool_sequence_violation(
+            trace, must_follow=must_follow, sequence_regex=seq_regex
+        )
+    except (ValueError, re.error) as exc:
+        return _verdict(
+            check,
+            trace,
+            passed=False,
+            reason=f"Invalid tool_sequence config: {exc}",
+            t0=t0,
+        )
+    return _verdict(check, trace, passed=not violated, reason=reason, step_index=step_idx, t0=t0)
+
+
 _DISPATCH = {
+    "reference_match": _eval_reference,
     "tool_called": _eval_tool_called,
     "tool_not_called_after": _eval_tool_not_called_after,
     "arg_matches": _eval_arg_matches,
@@ -740,6 +1214,10 @@ _DISPATCH = {
     "max_latency_ms": _eval_max_latency_ms,
     "max_tokens": _eval_max_tokens,
     "no_tool_errors": _eval_no_tool_errors,
+    "claim_vs_outcome": _eval_claim_vs_outcome,
+    "edit_without_verify": _eval_edit_without_verify,
+    "near_duplicate_retry": _eval_near_duplicate_retry,
+    "tool_sequence": _eval_tool_sequence,
     "custom_python": _eval_custom_python,
 }
 

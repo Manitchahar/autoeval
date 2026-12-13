@@ -161,6 +161,26 @@ failure catch rate and pass accuracy on Held-Out cases before applying a rubric 
 Read the production sample and regression pass rates separately. Commit the reviewed checks,
 labels, and regression cases.
 
+## Check a code change without modifying the reference
+
+Use the existing suite when available. In an empty workspace, run
+`autoeval discover --path traces.jsonl --json` for offline discovery.
+Run `autoeval validate --json` before scoring. Treat inconclusive checks as open questions.
+Fix the application in a separate step. Do not change checks, recorded inputs or approved labels
+to make the candidate pass.
+
+```sh
+autoeval baseline --save main --json
+autoeval inputs --offset 0 --limit 10 --json
+# Run the application on every page. Write one response per trace_id.
+autoeval evaluate --target candidate.jsonl --save patch --json
+autoeval compare main patch --html diff.html --json
+```
+
+For tool workflows supply full candidate messages, including calls and tool results.
+Inspect failures with `autoeval explain patch CASE_ID --json`. Use a fresh name for each
+attempt. A new failure, flaky verdict or unverified check blocks the comparison.
+
 ## Iterate on a prompt or model
 
 {prompt_paths}

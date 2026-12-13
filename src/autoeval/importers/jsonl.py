@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from datetime import UTC, datetime
 from pathlib import Path
@@ -29,14 +30,53 @@ from autoeval.redaction import Redactor
 from autoeval.store import AutoEvalStore
 
 
+def _safe_float(value: Any) -> float:
+    if isinstance(value, bool) or value is None:
+        return 0.0
+    try:
+        result = float(value)
+        return result if math.isfinite(result) else 0.0
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+
+
+def _safe_int(value: Any) -> int:
+    if isinstance(value, bool) or value is None:
+        return 0
+    try:
+        return int(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _coerce_id(value: Any) -> str | None:
+    if isinstance(value, (str, int)) and not isinstance(value, bool):
+        s = str(value).strip()
+        return s or None
+    return None
+
+
 def _parse_timestamp(value: Any) -> datetime:
     if isinstance(value, datetime):
         return value if value.tzinfo else value.replace(tzinfo=UTC)
-    if isinstance(value, (int, float)):
-        return datetime.fromtimestamp(float(value), tz=UTC)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            return datetime.fromtimestamp(float(value) / 1000 if abs(value) >= 1e12 else float(value), tz=UTC)
+        except (OverflowError, OSError, ValueError):
+            return utc_now()
     if isinstance(value, str) and value.strip():
         raw = value.strip()
-        if raw.endswith("Z"):
+        try:  # epoch seconds/millis exported as a string
+            num = float(raw)
+        except ValueError:
+            num = None
+        if num is not None and abs(num) >= 1e8:
+            # Heuristic: plain numeric strings are epoch timestamps, not ISO dates.
+            try:
+                return datetime.fromtimestamp(num / 1000 if abs(num) > 1e12 else num, tz=UTC)
+            except (OverflowError, OSError, ValueError):
+                return utc_now()
+        if raw.endswith(("Z", "z")):
             raw = raw[:-1] + "+00:00"
         try:
             dt = datetime.fromisoformat(raw)
@@ -46,7 +86,18 @@ def _parse_timestamp(value: Any) -> datetime:
     return utc_now()
 
 
+_MEDIA_BLOCK_TYPES = {
+    "image", "input_image", "image_url", "audio", "input_audio", "file", "input_file", "video",
+}
+
+
 def _coerce_content(raw_content: Any) -> str:
+    """Flatten str/list/dict content blocks (OpenAI + Anthropic styles) to text.
+
+    Media blocks become a short placeholder instead of dumping base64/URLs into
+    the transcript. ``tool_use`` blocks are handled by the message parser; if one
+    reaches here it is rendered compactly so the call is still visible.
+    """
     if raw_content is None:
         return ""
     if isinstance(raw_content, str):
@@ -54,20 +105,34 @@ def _coerce_content(raw_content: Any) -> str:
     if isinstance(raw_content, list):
         parts: list[str] = []
         for item in raw_content:
-            if isinstance(item, str):
-                parts.append(item)
-            elif isinstance(item, dict):
-                if "text" in item:
-                    parts.append(str(item["text"]))
-                elif "content" in item:
-                    parts.append(str(item["content"]))
-                else:
-                    parts.append(json.dumps(item))
-            else:
-                parts.append(str(item))
+            if item is None:
+                continue
+            text = _coerce_content(item)
+            if text:
+                parts.append(text)
         return "\n".join(parts)
     if isinstance(raw_content, dict):
-        return json.dumps(raw_content)
+        btype = str(raw_content.get("type") or "")
+        if btype in _MEDIA_BLOCK_TYPES:
+            return f"[{btype}]"
+        if btype == "tool_result":
+            inner = raw_content.get("content")
+            text = _coerce_content(inner) if inner is not None else ""
+            if raw_content.get("is_error"):
+                return f"Error: {text}" if text else "Error: tool_result"
+            return text
+        if btype == "tool_use":
+            return json.dumps(raw_content, ensure_ascii=False, default=str)
+        for key in ("text", "refusal", "output_text", "input_text"):
+            if raw_content.get(key) is not None:
+                return _coerce_content(raw_content[key])
+        if "content" in raw_content:
+            return _coerce_content(raw_content["content"])
+        if "value" in raw_content and btype:
+            return _coerce_content(raw_content["value"])
+        if "message" in raw_content and isinstance(raw_content["message"], str):
+            return raw_content["message"]
+        return json.dumps(raw_content, ensure_ascii=False, default=str)
     return str(raw_content)
 
 
@@ -96,6 +161,15 @@ def _parse_tool_definitions(raw_tools: Any) -> list[ToolDefinition]:
             raw_tools = json.loads(raw_tools)
         except json.JSONDecodeError:
             return []
+    if isinstance(raw_tools, dict):
+        # Single tool object, or a {name: schema} mapping (some exporters).
+        if raw_tools.get("name") or "function" in raw_tools:
+            raw_tools = [raw_tools]
+        else:
+            raw_tools = [
+                {"name": k, **(v if isinstance(v, dict) else {"parameters": v})}
+                for k, v in raw_tools.items()
+            ]
     if not isinstance(raw_tools, list):
         return []
 
@@ -134,19 +208,57 @@ def _parse_tool_definitions(raw_tools: Any) -> list[ToolDefinition]:
 
 
 def _parse_tool_calls(raw_calls: Any, step_idx: int) -> list[ToolCall]:
+    if isinstance(raw_calls, dict):
+        raw_calls = [raw_calls]
+    if isinstance(raw_calls, str):
+        try:
+            parsed = json.loads(raw_calls)
+            raw_calls = parsed if isinstance(parsed, list) else [parsed]
+        except json.JSONDecodeError:
+            # A bare string call (lost structure) is still a call: keep it visible.
+            return [ToolCall(
+                id=f"call_{step_idx}_1", name="unknown_tool", arguments={},
+                raw_arguments=raw_calls,
+                parse_error=f"tool_call is not structured JSON: {raw_calls[:120]}",
+            )]
     if not isinstance(raw_calls, list):
         return []
     calls: list[ToolCall] = []
+    seen_ids: dict[str, int] = {}
     for idx, tc in enumerate(raw_calls):
+        if isinstance(tc, str):
+            try:
+                tc = json.loads(tc)
+            except json.JSONDecodeError:
+                calls.append(ToolCall(
+                    id=f"call_{step_idx}_{idx + 1}", name="unknown_tool", arguments={},
+                    raw_arguments=tc,
+                    parse_error=f"tool_call is not structured JSON: {tc[:120]}",
+                ))
+                continue
         if not isinstance(tc, dict):
             continue
         fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
         name = str(fn.get("name") or tc.get("name") or "").strip()
-        if not name:
-            continue
-        raw_args = fn.get("arguments") if "arguments" in fn else tc.get("arguments")
+        if "arguments" in fn:
+            raw_args = fn.get("arguments")
+        elif "arguments" in tc:
+            raw_args = tc.get("arguments")
+        elif "input" in fn:  # Anthropic tool_use / OpenAI custom tools
+            raw_args = fn.get("input")
+        else:
+            raw_args = tc.get("input")
         args, raw_str, parse_err = _parse_tool_arguments(raw_args)
-        call_id = str(tc.get("id") or f"call_{step_idx}_{idx + 1}")
+        if not name:
+            # Never silently drop a call: downstream failure checks must see it.
+            name = "unknown_tool"
+            parse_err = (parse_err + "; " if parse_err else "") + "tool_call missing name"
+        call_id = _coerce_id(tc.get("call_id") or tc.get("id") or tc.get("tool_call_id")) or f"call_{step_idx}_{idx + 1}"
+        # Duplicate ids in one parallel-call block would corrupt id-based pairing.
+        n = seen_ids.get(call_id, 0) + 1
+        seen_ids[call_id] = n
+        if n > 1:
+            call_id = f"{call_id}#{n}"
         calls.append(
             ToolCall(
                 id=call_id,
@@ -161,7 +273,7 @@ def _parse_tool_calls(raw_calls: Any, step_idx: int) -> list[ToolCall]:
 
 def _normalize_role(raw_role: str) -> str:
     r = raw_role.strip().lower()
-    if r in ("system",):
+    if r in ("system", "developer"):
         return "system"
     if r in ("user", "human"):
         return "user"
@@ -172,38 +284,124 @@ def _normalize_role(raw_role: str) -> str:
     return "user"
 
 
+def _split_content_blocks(raw_content: Any) -> tuple[str, list[ToolCall], list[dict[str, Any]]]:
+    """Return (text, tool_use calls, tool_result blocks) from a content value."""
+    if not isinstance(raw_content, list):
+        return _coerce_content(raw_content), [], []
+    text_parts: list[str] = []
+    calls: list[ToolCall] = []
+    results: list[dict[str, Any]] = []
+    for block in raw_content:
+        if isinstance(block, dict) and block.get("type") == "tool_use":
+            name = str(block.get("name") or "").strip() or "unknown_tool"
+            raw_args = block.get("input") if "input" in block else block.get("arguments")
+            args, raw_str, parse_err = _parse_tool_arguments(raw_args)
+            if not str(block.get("name") or "").strip():
+                parse_err = (parse_err + "; " if parse_err else "") + "tool_call missing name"
+            calls.append(ToolCall(
+                id=_coerce_id(block.get("id")) or f"call_block_{len(calls) + 1}",
+                name=name, arguments=args, raw_arguments=raw_str, parse_error=parse_err,
+            ))
+        elif isinstance(block, dict) and block.get("type") == "tool_result":
+            results.append(block)
+        else:
+            t = _coerce_content(block)
+            if t:
+                text_parts.append(t)
+    return "\n".join(text_parts), calls, results
+
+
 def _parse_openai_messages(raw_messages: list[Any]) -> list[Message]:
     messages: list[Message] = []
-    for idx, item in enumerate(raw_messages):
+
+    def _add(msg: Message) -> None:
+        msg.step_index = len(messages)  # positional order is ground truth
+        messages.append(msg)
+
+    for item in raw_messages:
+        if isinstance(item, str):
+            if item.strip():
+                _add(Message(role="user", content=item))
+            continue
         if not isinstance(item, dict):
             continue
-        role = _normalize_role(str(item.get("role") or "user"))
-        content = _coerce_content(item.get("content"))
-        tool_calls = _parse_tool_calls(item.get("tool_calls"), idx)
+        itype = str(item.get("type") or "")
+        # OpenAI Responses-API items used as message entries.
+        if itype in ("function_call", "custom_tool_call") and "role" not in item:
+            raw_args = item.get("arguments") if "arguments" in item else item.get("input")
+            args, raw_str, parse_err = _parse_tool_arguments(raw_args)
+            name = str(item.get("name") or "").strip()
+            if not name:
+                name = "unknown_tool"
+                parse_err = (parse_err + "; " if parse_err else "") + "tool_call missing name"
+            _add(Message(
+                role="assistant", content=_coerce_content(item.get("content")),
+                tool_calls=[ToolCall(
+                    id=_coerce_id(item.get("call_id") or item.get("id")) or f"call_{len(messages)}_1",
+                    name=name, arguments=args, raw_arguments=raw_str, parse_error=parse_err,
+                )],
+            ))
+            continue
+        if itype in ("function_call_output", "custom_tool_call_output") and "role" not in item:
+            _add(Message(
+                role="tool",
+                content=_coerce_content(item.get("output") if "output" in item else item.get("content")),
+                tool_call_id=_coerce_id(item.get("call_id") or item.get("id")),
+                tool_name=_coerce_id(item.get("name")),
+            ))
+            continue
+
+        if not item.get("role") and _coerce_id(item.get("tool_call_id")):
+            role = "tool"
+        else:
+            role = _normalize_role(str(item.get("role") or "user"))
+        text, block_calls, tool_results = _split_content_blocks(item.get("content"))
+        tool_calls = _parse_tool_calls(item.get("tool_calls"), len(messages))
+        for bc in block_calls:  # keep ids unique across both sources
+            if any(c.id == bc.id for c in tool_calls):
+                bc = bc.model_copy(update={"id": f"{bc.id}#b"})
+            tool_calls.append(bc)
         if not tool_calls and isinstance(item.get("function_call"), dict):
             fc = item["function_call"]
             args, raw_str, parse_err = _parse_tool_arguments(fc.get("arguments"))
-            tool_calls = [
-                ToolCall(
-                    id=f"call_{idx}_1",
-                    name=str(fc.get("name") or ""),
-                    arguments=args,
-                    raw_arguments=raw_str,
-                    parse_error=parse_err,
-                )
-            ]
-        messages.append(
-            Message(
-                step_index=int(item.get("step_index", idx)),
-                role=role,  # type: ignore[arg-type]
-                content=content,
-                tool_calls=tool_calls,
-                tool_call_id=item.get("tool_call_id"),
-                tool_name=item.get("name") or item.get("tool_name"),
-                timestamp=_parse_timestamp(item["timestamp"]) if item.get("timestamp") else None,
-                span_id=item.get("span_id"),
-            )
-        )
+            name = str(fc.get("name") or "").strip()
+            if not name:
+                name = "unknown_tool"
+                parse_err = (parse_err + "; " if parse_err else "") + "tool_call missing name"
+            tool_calls = [ToolCall(
+                id=f"call_{len(messages)}_1", name=name, arguments=args,
+                raw_arguments=raw_str, parse_error=parse_err,
+            )]
+
+        ts = _parse_timestamp(item["timestamp"]) if item.get("timestamp") else None
+        span_id = _coerce_id(item.get("span_id"))
+
+        if tool_results:
+            # Anthropic-style: tool results ride in a user turn. Emit one tool
+            # message per result so each pairs with its call by id.
+            for tr in tool_results:
+                _add(Message(
+                    role="tool", content=_coerce_content(tr), timestamp=ts, span_id=span_id,
+                    tool_call_id=_coerce_id(tr.get("tool_use_id") or tr.get("tool_call_id") or tr.get("id")),
+                    tool_name=_coerce_id(tr.get("name")),
+                ))
+            if text.strip() or role != "user":
+                _add(Message(
+                    role=role, content=text, tool_calls=tool_calls, timestamp=ts, span_id=span_id,
+                    tool_call_id=_coerce_id(item.get("tool_call_id")),
+                    tool_name=_coerce_id(item.get("name") or item.get("tool_name")),
+                ))
+            continue
+
+        _add(Message(
+            role=role,  # type: ignore[arg-type]
+            content=text,
+            tool_calls=tool_calls,
+            tool_call_id=_coerce_id(item.get("tool_call_id")),
+            tool_name=_coerce_id(item.get("name") or item.get("tool_name")),
+            timestamp=ts,
+            span_id=span_id,
+        ))
     return messages
 
 
@@ -315,6 +513,7 @@ def _parse_hf_conversations(raw: dict[str, Any]) -> list[Message]:
             if role == "assistant" and not tool_calls:
                 xml_calls = _HERMES_TOOL_CALL_RE.findall(text_val)
                 if xml_calls:
+                    parsed_ok = 0
                     for raw_xml in xml_calls:
                         call_seq += 1
                         try:
@@ -322,6 +521,7 @@ def _parse_hf_conversations(raw: dict[str, Any]) -> list[Message]:
                         except json.JSONDecodeError:
                             parsed_xml = None
                         if isinstance(parsed_xml, dict) and parsed_xml.get("name"):
+                            parsed_ok += 1
                             args, raw_str, parse_err = _parse_tool_arguments(parsed_xml.get("arguments"))
                             cid = str(parsed_xml.get("id") or f"call_hermes_{call_seq}")
                             tool_calls.append(
@@ -333,7 +533,10 @@ def _parse_hf_conversations(raw: dict[str, Any]) -> list[Message]:
                                     parse_error=parse_err,
                                 )
                             )
-                    text_val = _HERMES_TOOL_CALL_RE.sub("", text_val).strip()
+                    # Only strip when every block parsed; otherwise keep the raw
+                    # text so a malformed call is visible instead of vanishing.
+                    if parsed_ok == len(xml_calls):
+                        text_val = _HERMES_TOOL_CALL_RE.sub("", text_val).strip()
             if tool_calls:
                 last_call_id = tool_calls[-1].id
                 last_call_name = tool_calls[-1].name
@@ -411,25 +614,26 @@ def _extract_metrics(raw: dict[str, Any]) -> TraceMetrics:
         except ValidationError:
             return TraceMetrics()
     usage = raw.get("usage") if isinstance(raw.get("usage"), dict) else {}
-    in_tok = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
-    out_tok = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
-    tot_tok = int(usage.get("total_tokens") or (in_tok + out_tok))
+    in_tok = _safe_int(usage.get("prompt_tokens") or usage.get("input_tokens"))
+    out_tok = _safe_int(usage.get("completion_tokens") or usage.get("output_tokens"))
+    tot_tok = _safe_int(usage.get("total_tokens")) or (in_tok + out_tok)
+    model = raw.get("model")
     return TraceMetrics(
-        total_latency_ms=float(raw.get("latency_ms") or 0.0),
+        total_latency_ms=_safe_float(raw.get("latency_ms")),
         input_tokens=in_tok,
         output_tokens=out_tok,
         total_tokens=tot_tok,
-        cost_usd=float(raw.get("cost_usd") or 0.0),
-        model=raw.get("model"),
+        cost_usd=_safe_float(raw.get("cost_usd")),
+        model=str(model) if isinstance(model, (str, int)) and str(model).strip() else None,
     )
 
 
 def _stable_trace_id(line_num: int, raw: dict[str, Any], source_label: str) -> str:
-    candidate = raw.get("trace_id") or raw.get("id")
+    candidate = _coerce_id(raw.get("trace_id") or raw.get("id"))
     if candidate:
-        return str(candidate)
+        return candidate
     digest = hashlib.sha256(
-        f"{source_label}:{line_num}:{json.dumps(raw, sort_keys=True)}".encode()
+        f"{source_label}:{line_num}:{json.dumps(raw, sort_keys=True, default=str)}".encode()
     ).hexdigest()[:16]
     return f"{source_label}-{digest}"
 
@@ -450,9 +654,7 @@ def parse_trace_record(
         return finalize_trace(trace, redactor=redactor)
 
     trace_id = _stable_trace_id(line_num, raw, source_label)
-    session_id = raw.get("session_id") or raw.get("conversation_id")
-    if session_id is not None:
-        session_id = str(session_id)
+    session_id = _coerce_id(raw.get("session_id") or raw.get("conversation_id"))
 
     tool_defs = _parse_tool_definitions(
         raw.get("tools") if "tools" in raw else raw.get("tool_definitions") or raw.get("functions")
@@ -461,6 +663,13 @@ def parse_trace_record(
     # (b) OpenAI chat-style JSONL & (c) HF messages+tools
     if isinstance(raw.get("messages"), list):
         messages = _parse_openai_messages(raw["messages"])
+    elif isinstance(raw.get("output"), list) and any(
+        isinstance(x, dict) and ("role" in x or str(x.get("type") or "").startswith(("function_call", "custom_tool_call")))
+        for x in raw["output"]
+    ):
+        # OpenAI Responses-API export: structured output items, not plain text.
+        prefix = raw["input"] if isinstance(raw.get("input"), list) else []
+        messages = _parse_openai_messages([*prefix, *raw["output"]])
     # (c1) HF conversations (ShareGPT / Glaive / Hermes)
     elif isinstance(raw.get("conversations"), list):
         messages = _parse_hf_conversations(raw)
@@ -476,13 +685,25 @@ def parse_trace_record(
             messages.append(Message(step_index=0, role="system", content=_coerce_content(raw["system"])))
         if prompt_text:
             messages.append(Message(step_index=len(messages), role="user", content=prompt_text))
-        if resp_text:
+        if resp_text or any(k in raw for k in ("response", "output", "completion")):
             messages.append(Message(step_index=len(messages), role="assistant", content=resp_text))
 
     system_prompt = _coerce_content(raw.get("system_prompt") or raw.get("system") or "")
     created_at = _parse_timestamp(raw.get("created_at") or raw.get("timestamp"))
-    tags = [str(t) for t in (raw.get("tags") or [])]
-    metadata = dict(raw.get("metadata") or {})
+    raw_tags = raw.get("tags")
+    if isinstance(raw_tags, str):
+        tags = [raw_tags] if raw_tags.strip() else []
+    elif isinstance(raw_tags, list):
+        tags = [str(t) for t in raw_tags if isinstance(t, (str, int, float)) and str(t).strip()]
+    else:
+        tags = []
+    raw_meta = raw.get("metadata")
+    if isinstance(raw_meta, dict):
+        metadata = dict(raw_meta)
+    elif raw_meta is None:
+        metadata = {}
+    else:  # string/list metadata would crash dict(); preserve it visibly
+        metadata = {"value": raw_meta}
 
     trace = CanonicalTrace(
         trace_id=trace_id,
@@ -490,7 +711,7 @@ def parse_trace_record(
         created_at=created_at,
         lineage=TraceLineage(
             source_platform=platform,  # type: ignore[arg-type]
-            external_trace_id=str(raw.get("id") or raw.get("trace_id") or trace_id),
+            external_trace_id=_coerce_id(raw.get("id") or raw.get("trace_id")) or trace_id,
             external_session_id=session_id,
         ),
         system_prompt=system_prompt,
@@ -509,32 +730,64 @@ def import_jsonl(
     redactor: Redactor | None = None,
     source_label: str = "jsonl",
 ) -> ImportCapabilityReport:
-    """Import traces from a JSONL file into local SQLite store and return capability report."""
-    text = path.read_text(encoding="utf-8")
+    """Import traces from a JSONL file into local SQLite store and return capability report.
+
+    Malformed lines/records are skipped (and reported in ``warnings``) instead of
+    aborting the whole file, so one corrupt export line cannot lose the rest.
+    """
+    text = path.read_text(encoding="utf-8-sig")  # tolerate a BOM from Windows exports
     stripped = text.lstrip()
 
     records: list[tuple[int, dict[str, Any]]] = []
-    if stripped.startswith("["):
-        loaded = json.loads(stripped)
-        if isinstance(loaded, list):
-            for idx, item in enumerate(loaded, start=1):
-                if isinstance(item, dict):
-                    records.append((idx, item))
+    invalid: list[str] = []  # human-readable locations of skipped records
+
+    def _collect(items: list[Any], locate) -> None:
+        for n, item in enumerate(items, start=1):
+            if isinstance(item, dict):
+                records.append((locate(n), item))
+            else:
+                invalid.append(f"{locate(n)}: not a JSON object ({type(item).__name__})")
+
+    loaded_whole: Any = None
+    if stripped.startswith(("[", "{")):
+        try:
+            loaded_whole = json.loads(stripped)
+        except json.JSONDecodeError:
+            loaded_whole = None  # fall through to per-line JSONL parsing
+    if isinstance(loaded_whole, list):
+        _collect(loaded_whole, lambda n: n)
+    elif isinstance(loaded_whole, dict):
+        records.append((1, loaded_whole))
     else:
+        if stripped.startswith("[") and loaded_whole is None and stripped:
+            invalid.append("file: malformed JSON array (could not parse as a whole)")
         for line_num, line in enumerate(text.splitlines(), start=1):
             line_s = line.strip()
             if not line_s:
                 continue
-            item = json.loads(line_s)
+            try:
+                item = json.loads(line_s)
+            except json.JSONDecodeError as exc:
+                invalid.append(f"line {line_num}: invalid JSON ({exc.msg})")
+                continue
             if isinstance(item, dict):
                 records.append((line_num, item))
+            else:
+                invalid.append(f"line {line_num}: not a JSON object ({type(item).__name__})")
 
     seen_ids: set[str] = set()
     unique_traces: list[CanonicalTrace] = []
     in_file_dups = 0
 
     for line_num, raw in records:
-        trace = parse_trace_record(raw, line_num, source_label=source_label, redactor=redactor)
+        try:
+            trace = parse_trace_record(raw, line_num, source_label=source_label, redactor=redactor)
+            if not trace.messages and not trace.tool_events:
+                invalid.append(f"record {line_num}: no recognizable messages or tool events")
+                continue
+        except (ValueError, TypeError, KeyError, OverflowError, OSError) as exc:
+            invalid.append(f"record {line_num}: could not parse ({type(exc).__name__})")
+            continue
         if trace.trace_id in seen_ids:
             in_file_dups += 1
             continue
@@ -549,6 +802,12 @@ def import_jsonl(
     eval_only = len(unique_traces) - replay_capable
 
     warnings: list[str] = []
+    if invalid:
+        preview = "; ".join(invalid[:5])
+        more = f"; ... (+{len(invalid) - 5} more)" if len(invalid) > 5 else ""
+        warnings.append(f"Skipped {len(invalid)} malformed record(s): {preview}{more}")
+    if in_file_dups:
+        warnings.append(f"{in_file_dups} duplicate trace(s) within the file were skipped.")
     if eval_only > 0:
         warnings.append(
             f"{eval_only} trace(s) lack tool_definitions or replayable assistant steps "
