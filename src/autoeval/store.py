@@ -187,6 +187,8 @@ class AutoEvalStore:
         source_platform: str | None = None,
         replay_only: bool = False,
     ) -> list[CanonicalTrace]:
+        if limit is not None and int(limit) <= 0:
+            return []
         clauses: list[str] = []
         params: list[Any] = []
         if source_platform:
@@ -196,7 +198,10 @@ class AutoEvalStore:
             clauses.append("can_replay_step = 1")
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         lim = f"LIMIT {int(limit)}" if limit is not None else ""
-        sql = f"SELECT payload_json FROM traces {where} ORDER BY julianday(created_at) DESC {lim}"
+        sql = (
+            f"SELECT payload_json FROM traces {where} "
+            f"ORDER BY julianday(created_at) DESC, created_at DESC {lim}"
+        )
         with self._connect() as conn:
             rows = conn.execute(sql, params).fetchall()
         return [CanonicalTrace.model_validate_json(r["payload_json"]) for r in rows]
@@ -264,7 +269,7 @@ class AutoEvalStore:
     def get_latest_scan(self) -> ScanSummary | None:
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT payload_json FROM scans ORDER BY julianday(created_at) DESC LIMIT 1"
+                "SELECT payload_json FROM scans ORDER BY julianday(created_at) DESC, created_at DESC LIMIT 1"
             ).fetchone()
         if not row:
             return None
@@ -272,7 +277,7 @@ class AutoEvalStore:
 
     def list_failure_modes(self, scan_id: str | None = None) -> list[FailureMode]:
         with self._connect() as conn:
-            if scan_id:
+            if scan_id is not None:
                 rows = conn.execute(
                     "SELECT payload_json FROM failure_modes WHERE scan_id = ?", (scan_id,)
                 ).fetchall()
@@ -307,7 +312,7 @@ class AutoEvalStore:
     def get_latest_eval_run(self) -> EvalRunSummary | None:
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT payload_json FROM eval_runs ORDER BY julianday(created_at) DESC LIMIT 1"
+                "SELECT payload_json FROM eval_runs ORDER BY julianday(created_at) DESC, created_at DESC LIMIT 1"
             ).fetchone()
         if not row:
             return None
@@ -323,7 +328,7 @@ class AutoEvalStore:
     def get_latest_replay_run(self) -> ReplaySummary | None:
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT payload_json FROM replay_runs ORDER BY julianday(created_at) DESC LIMIT 1"
+                "SELECT payload_json FROM replay_runs ORDER BY julianday(created_at) DESC, created_at DESC LIMIT 1"
             ).fetchone()
         if not row:
             return None

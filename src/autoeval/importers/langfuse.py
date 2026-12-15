@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections import defaultdict
 from datetime import datetime, timedelta
 from typing import Any
@@ -13,11 +14,14 @@ import httpx
 from autoeval.importers.base import extract_tool_events, finalize_trace
 from autoeval.importers.jsonl import (
     _coerce_content,
+    _coerce_id,
     _parse_openai_messages,
     _parse_timestamp,
     _parse_tool_arguments,
     _parse_tool_calls,
     _parse_tool_definitions,
+    _safe_float,
+    _safe_int,
 )
 from autoeval.models import (
     CanonicalTrace,
@@ -81,12 +85,13 @@ def _obs_timestamp(obs: dict[str, Any]) -> datetime:
 
 
 def _obs_latency_ms(obs: dict[str, Any]) -> float | None:
-    if obs.get("latency") is not None:
+    if obs.get("latency") is not None and not isinstance(obs["latency"], bool):
         try:
             val = float(obs["latency"])
-            # Langfuse latency is sometimes in seconds (< 100) or ms; keep if > 0
-            return round(val * 1000.0, 2) if val < 60 else round(val, 2)
-        except (TypeError, ValueError):
+            if math.isfinite(val) and val >= 0:
+                # Langfuse latency is sometimes in seconds (< 60) or ms; keep if >= 0
+                return round(val * 1000.0, 2) if val < 60 else round(val, 2)
+        except (TypeError, ValueError, OverflowError):
             pass
     start_raw = obs.get("startTime")
     end_raw = obs.get("endTime")
@@ -243,7 +248,7 @@ def _observations_to_trace(
         span_tool_events.append(
             ToolEvent(
                 step_index=idx,
-                tool_call_id=meta.get("tool_call_id") or obs.get("id"),
+                tool_call_id=_coerce_id(meta.get("tool_call_id")) or _coerce_id(obs.get("id")),
                 name=str(obs.get("name") or "tool"),
                 arguments=args,
                 raw_arguments=raw_str,
@@ -271,10 +276,10 @@ def _observations_to_trace(
             model_name = str(obs["model"])
         usage = obs.get("usage") if isinstance(obs.get("usage"), dict) else {}
         usage_details = obs.get("usageDetails") if isinstance(obs.get("usageDetails"), dict) else {}
-        in_tok += int(usage.get("input") or usage.get("promptTokens") or usage_details.get("input") or 0)
-        out_tok += int(usage.get("output") or usage.get("completionTokens") or usage_details.get("output") or 0)
-        tot_tok += int(usage.get("total") or usage.get("totalTokens") or usage_details.get("total") or 0)
-        cost_usd += float(obs.get("calculatedTotalCost") or usage.get("totalCost") or 0.0)
+        in_tok += _safe_int(usage.get("input") or usage.get("promptTokens") or usage_details.get("input"))
+        out_tok += _safe_int(usage.get("output") or usage.get("completionTokens") or usage_details.get("output"))
+        tot_tok += _safe_int(usage.get("total") or usage.get("totalTokens") or usage_details.get("total"))
+        cost_usd += _safe_float(obs.get("calculatedTotalCost") or usage.get("totalCost"))
         lat = _obs_latency_ms(obs)
         if lat:
             total_latency_ms += lat
@@ -326,6 +331,9 @@ def import_langfuse(
 
     all_observations: list[dict[str, Any]] = []
     pages_fetched = 0
+    seen_cursors: set[str] = set()
+    if cursor is not None:
+        seen_cursors.add(cursor)
 
     while True:
         params: dict[str, Any] = {"limit": 1000}
@@ -342,9 +350,13 @@ def import_langfuse(
         meta = payload.get("meta") or {}
         next_cursor = meta.get("cursor")
         # CRITICAL: loop strictly until meta.cursor is None/empty even if data is empty.
-        if next_cursor is None or str(next_cursor) == "":
+        if next_cursor is None:
             break
-        cursor = str(next_cursor)
+        next_cursor_str = str(next_cursor)
+        if not next_cursor_str or next_cursor_str in seen_cursors:
+            break
+        seen_cursors.add(next_cursor_str)
+        cursor = next_cursor_str
 
     by_trace: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for obs in all_observations:
@@ -460,6 +472,8 @@ def write_scores_to_langfuse(
     """Write binary evaluation verdicts to Langfuse via POST /api/public/scores idempotently."""
     written = 0
     for verdict in verdicts:
+        if verdict.abstained:
+            continue
         trace = traces_by_id.get(verdict.trace_id)
         if trace is None or not trace.lineage.external_trace_id:
             continue

@@ -261,6 +261,8 @@ def test_judge_trust_requires_sufficient_held_out_calibration() -> None:
     weak = _judge(held_out_tpr=0.5, held_out_tnr=0.9, held_out_n=20, held_out_n_fail=10, held_out_n_pass=10)
     tiny = _judge(held_out_tpr=1.0, held_out_tnr=1.0, held_out_n=2, held_out_n_fail=1, held_out_n_pass=1)
     good.id, thin.id, weak.id, tiny.id = "good", "thin", "weak", "tiny"
+    for judge in (good, thin, weak, tiny):
+        judge.calibration.judge_fingerprint = judge.judge_fingerprint()
     results = _by_id(validate_checks(ChecksFile(checks=[good, thin, weak, tiny]), []))
     assert results["good"]["status"] == "validated"
     assert results["good"]["wilson_tpr_low"] >= 0.7 and results["good"]["wilson_tnr_low"] >= 0.7

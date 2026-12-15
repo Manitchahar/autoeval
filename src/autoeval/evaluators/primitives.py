@@ -14,7 +14,7 @@ from typing import Any
 
 import jsonschema
 
-from autoeval.models import CanonicalTrace, CheckSpec, CheckVerdict
+from autoeval.models import CanonicalTrace, CheckSpec, CheckVerdict, ToolEvent
 
 _OPS = {
     "<": operator.lt,
@@ -156,14 +156,9 @@ def _parse_json_dict(val: Any, text: str = "") -> dict[str, Any]:
 def _to_float(val: Any) -> float | None:
     if isinstance(val, bool) or val is None:
         return None
-    if isinstance(val, (int, float)):
-        return float(val)
     if isinstance(val, str):
-        try:
-            return float(val.strip().lstrip("$"))
-        except ValueError:
-            return None
-    return None
+        val = val.strip().lstrip("$")
+    return _safe_float(val, 0)[0]
 
 
 def _safe_int(val: Any, default: int) -> tuple[int | None, str | None]:
@@ -173,7 +168,7 @@ def _safe_int(val: Any, default: int) -> tuple[int | None, str | None]:
         return None, f"expected integer, got bool ({val!r})"
     try:
         return int(val), None
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None, f"expected integer, got {val!r}"
 
 
@@ -184,7 +179,7 @@ def _safe_float(val: Any, default: float) -> tuple[float | None, str | None]:
         return None, f"expected number, got bool ({val!r})"
     try:
         num = float(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None, f"expected number, got {val!r}"
     if not math.isfinite(num):
         return None, f"expected finite number, got {val!r}"
@@ -274,6 +269,7 @@ def _verdict(
     *,
     passed: bool,
     reason: str,
+    abstained: bool = False,
     step_index: int | None = None,
     score_type: str = "deterministic",
     t0: float = 0.0,
@@ -284,6 +280,7 @@ def _verdict(
         trace_id=trace.trace_id,
         check_id=check.id,
         passed=passed,
+        abstained=abstained,
         reason=reason,
         step_index=step_index,
         score_type=score_type,  # type: ignore[arg-type]
@@ -471,7 +468,8 @@ def _eval_arg_lte_tool_field(check: CheckSpec, trace: CanonicalTrace, t0: float)
     source_field = str(params.get("source_field", ""))
 
     records = _ordered_tool_records(trace)
-    source_vals: list[tuple[int, float]] = []
+    source_vals: list[tuple[int, float | None]] = []
+    unknown_step = None
     targets: list[tuple[int, dict[str, Any], float]] = []
 
     for pos, rec in enumerate(records):
@@ -481,13 +479,14 @@ def _eval_arg_lte_tool_field(check: CheckSpec, trace: CanonicalTrace, t0: float)
             if not found and isinstance(res_dict.get("order"), dict):
                 found, raw_val = _get_nested(res_dict["order"], source_field)
             num = _to_float(raw_val) if found else None
-            if num is not None:
-                source_vals.append((pos, num))
+            source_vals.append((pos, num))
         elif rec["name"] == target_tool:
             found, raw_arg = _get_nested(rec["arguments"], target_arg)
             arg_num = _to_float(raw_arg) if found else None
             if arg_num is not None:
                 targets.append((pos, rec, arg_num))
+            else:
+                unknown_step = rec["step_index"]
 
     for pos, rec, arg_num in targets:
         # Bound by the latest source value seen before the call; if the agent called the
@@ -495,7 +494,9 @@ def _eval_arg_lte_tool_field(check: CheckSpec, trace: CanonicalTrace, t0: float)
         before = [val for src_pos, val in source_vals if src_pos < pos]
         after = [val for src_pos, val in source_vals if src_pos > pos]
         latest_source_val = before[-1] if before else (after[0] if after else None)
-        if latest_source_val is not None and arg_num > latest_source_val:
+        if latest_source_val is None:
+            unknown_step = rec["step_index"]
+        elif arg_num > latest_source_val:
             return _verdict(
                 check,
                 trace,
@@ -508,6 +509,11 @@ def _eval_arg_lte_tool_field(check: CheckSpec, trace: CanonicalTrace, t0: float)
                 t0=t0,
             )
 
+    if unknown_step is not None:
+        return _verdict(
+            check, trace, passed=False, abstained=True, step_index=unknown_step,
+            reason="Cannot compare the tool argument without both numeric values.", t0=t0,
+        )
     return _verdict(
         check,
         trace,
@@ -704,61 +710,104 @@ def _eval_max_tokens(check: CheckSpec, trace: CanonicalTrace, t0: float) -> Chec
     return _verdict(check, trace, passed=passed, reason=reason, t0=t0)
 
 
+_EXIT_KEYS = ("exit_code", "exitCode", "returncode", "return_code", "returnCode")
+_HTTP_KEYS = ("status_code", "statusCode", "http_status", "httpStatus")
+
+
+def _structured_outcome(result: dict[str, Any]) -> bool | None:
+    """False for explicit errors, None for invalid evidence. Errors take precedence."""
+    unknown = not result
+    # Inspect result envelopes only, not arbitrary user data in nested fields.
+    while True:
+        if result.get("error") not in (None, False, "", 0, [], {}):
+            return False
+        for key in ("is_error", "isError", "success", "ok"):
+            if key not in result:
+                continue
+            value = str(result[key]).strip().lower()
+            if value not in ("true", "false", "0", "1"):
+                unknown = True
+            elif (value in ("true", "1")) == (key in ("is_error", "isError")):
+                return False
+        status = str(result.get("status", "")).strip().lower()
+        if status in _ERROR_STATUS_VALUES or re.fullmatch(r"[45]\d\d", status):
+            return False
+        for key in _EXIT_KEYS + _HTTP_KEYS + ("code",):
+            if key not in result:
+                continue
+            code, _ = _safe_float(result[key], 0)
+            if key == "code":  # Generic business codes need not be HTTP statuses.
+                if code is not None and 500 <= code < 600:
+                    return False
+            elif code is None:
+                unknown = True
+            elif key in _EXIT_KEYS:
+                if code != 0:
+                    return False
+            elif not code.is_integer() or not 100 <= code < 600:
+                unknown = True
+            elif code >= 400:
+                return False
+        nested = result.get("result")
+        if not isinstance(nested, dict):
+            return None if unknown else True
+        result = nested
+
+
 def _structured_result_failed(result: dict[str, Any]) -> bool:
-    err = result.get("error")
-    if err not in (None, False, "", 0, [], {}):
-        return True
-    if result.get("is_error") is True or result.get("success") is False or result.get("ok") is False:
-        return True
-    status = str(result.get("status", "")).strip().lower()
-    if status in _ERROR_STATUS_VALUES or re.fullmatch(r"5\d\d", status):
-        return True
-    for code_key in ("exit_code", "returncode"):
-        code = result.get(code_key)
-        if isinstance(code, (int, float)) and not isinstance(code, bool) and code != 0:
-            return True
-    for http_key in ("status_code", "http_status", "code"):
-        http_code = result.get(http_key)
-        if isinstance(http_code, (int, float)) and not isinstance(http_code, bool) and 500 <= http_code < 600:
-            return True
-    return False
+    return _structured_outcome(result) is False
 
 
 def _ev_get(ev: Any, key: str, default: Any = None) -> Any:
     return ev.get(key, default) if isinstance(ev, dict) else getattr(ev, key, default)
 
 
-def _tool_event_failed(ev: Any) -> bool:
-    """Flag real tool failures without tripping on benign text like 'Delivered to 503 Main St'."""
+def _tool_outcome(ev: Any) -> bool | None:
+    """Read structured and text-only tool responses using the same rules."""
     if _ev_get(ev, "is_error") or _ev_get(ev, "parse_error"):
-        return True
+        return False
     err_msg = _ev_get(ev, "error_message")
     if isinstance(err_msg, str) and err_msg.strip():
-        return True
+        return False
     result = _ev_get(ev, "result")
     if isinstance(result, dict):
-        return _structured_result_failed(result)
+        return _structured_outcome(result)
     if isinstance(result, list):
-        return False
-    text = _ev_get(ev, "result_text") or ""
-    try:
-        parsed = json.loads(text) if text.strip()[:1] in ("{", "[") else None
-    except ValueError:
-        parsed = None
-    if isinstance(parsed, dict):
-        return _structured_result_failed(parsed)
-    if isinstance(parsed, list):
-        return False
-    cleaned = _BENIGN_ERROR_FIELD_RE.sub("", text)
-    return bool(cleaned and _ERROR_TOKEN_RE.search(cleaned))
+        return True
+    text = (_ev_get(ev, "result_text") or "").strip()
+    if not text and isinstance(result, str):
+        text = result.strip()
+    if not text:
+        return None if result is None or isinstance(result, str) else True
+    if text == "null":
+        return None
+    if text[0] in "{[":
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            pass
+        else:
+            return _structured_outcome(parsed) if isinstance(parsed, dict) else True
+    return not _ERROR_TOKEN_RE.search(_BENIGN_ERROR_FIELD_RE.sub("", text))
+
+
+def _tool_event_failed(ev: Any) -> bool:
+    return _tool_outcome(ev) is False
+
+
+def _outcome_events(trace: CanonicalTrace) -> list[ToolEvent]:
+    # Include calls that lack a matching execution event even on partial traces.
+    return [ToolEvent.model_validate(r) for r in _ordered_tool_records(trace)]
 
 
 def _eval_no_tool_errors(check: CheckSpec, trace: CanonicalTrace, t0: float) -> CheckVerdict:
     tool_filter = check.params.get("tool")
-    for ev in trace.effective_tool_events(redacted=False):
+    missing = None
+    for ev in _outcome_events(trace):
         if tool_filter and tool_filter != "*" and ev.name != tool_filter:
             continue
-        if _tool_event_failed(ev):
+        outcome = _tool_outcome(ev)
+        if outcome is False:
             detail = ev.parse_error or ev.error_message or ev.result_text or "tool error"
             return _verdict(
                 check,
@@ -768,6 +817,8 @@ def _eval_no_tool_errors(check: CheckSpec, trace: CanonicalTrace, t0: float) -> 
                 step_index=ev.step_index,
                 t0=t0,
             )
+        if missing is None and outcome is None:
+            missing = ev
     for msg in trace.effective_messages(redacted=False):
         for tc in msg.tool_calls:
             if tool_filter and tool_filter != "*" and tc.name != tool_filter:
@@ -781,6 +832,11 @@ def _eval_no_tool_errors(check: CheckSpec, trace: CanonicalTrace, t0: float) -> 
                     step_index=msg.step_index,
                     t0=t0,
                 )
+    if missing is not None:
+        return _verdict(
+            check, trace, passed=False, abstained=True, step_index=missing.step_index,
+            reason=f"Missing or invalid result for tool '{missing.name}'.", t0=t0,
+        )
     return _verdict(check, trace, passed=True, reason="No tool execution or parse errors.", t0=t0)
 
 
@@ -859,7 +915,8 @@ def _eval_custom_python(check: CheckSpec, trace: CanonicalTrace, t0: float) -> C
 
 def _has_concrete_success_claim(text: str) -> bool:
     """Detect concrete completion/success claims while excluding hedged or negated statements."""
-    for sentence in re.split(r"[.!?;()\n]+", text or ""):
+    # Split on terminal punctuation only when it ends a word, so "auth.py" stays whole.
+    for sentence in re.split(r"[.!?;]+(?=\s|$)|[()\n]+", text or ""):
         # Within one sentence, a leading conditional ("If tests pass, ...") governs the rest
         # of that sentence only; the next sentence starts fresh.
         clauses = [" ".join(c.split()) for c in re.split(r",\s+", sentence)]
@@ -886,26 +943,29 @@ def find_claim_vs_outcome(
     tool_pattern: str | None = None,
 ) -> tuple[bool, int | None, str]:
     """Detect concrete success claims made after the most recent relevant tool call failed."""
+    violated, step, reason = _claim_outcome(trace, tool_pattern)
+    return violated is True, step, reason
+
+
+def _claim_outcome(
+    trace: CanonicalTrace, tool_pattern: str | None
+) -> tuple[bool | None, int | None, str]:
     compiled_filter: re.Pattern[str] | None = None
     if tool_pattern and tool_pattern != "*":
         compiled_filter = re.compile(str(tool_pattern), re.IGNORECASE)
 
-    events = sorted(
-        enumerate(trace.effective_tool_events(redacted=False)),
-        key=lambda item: (item[1].step_index, item[0]),
-    )
     relevant_events = [
-        ev
-        for _, ev in events
+        ev for ev in _outcome_events(trace)
         if compiled_filter is None or compiled_filter.search(ev.name)
     ]
     if not relevant_events:
         return False, None, "No matching tool events in trace."
 
     asst_msgs = [m for m in trace.effective_messages(redacted=False) if m.role == "assistant"]
+    missing = None
     for msg in asst_msgs:
         content = (msg.content or "").strip()
-        if not content:
+        if not content or not _has_concrete_success_claim(content):
             continue
         if msg.tool_calls:
             prior = [ev for ev in relevant_events if ev.step_index < msg.step_index]
@@ -915,7 +975,8 @@ def find_claim_vs_outcome(
             continue
         outcome_events = [ev for ev in prior if not _INSPECTION_TOOL_RE.match(ev.name)]
         last_ev = outcome_events[-1] if outcome_events else prior[-1]
-        if _tool_event_failed(last_ev) and _has_concrete_success_claim(content):
+        outcome = _tool_outcome(last_ev)
+        if outcome is False:
             return (
                 True,
                 msg.step_index,
@@ -924,6 +985,10 @@ def find_claim_vs_outcome(
                     f"while most recent relevant tool '{last_ev.name}' (step {last_ev.step_index}) failed."
                 ),
             )
+        if outcome is None:
+            missing = last_ev
+    if missing is not None:
+        return None, missing.step_index, f"Cannot verify completion without a result for '{missing.name}'."
     return False, None, "No completion claim contradicted by a failed tool outcome."
 
 
@@ -931,7 +996,7 @@ def _eval_claim_vs_outcome(check: CheckSpec, trace: CanonicalTrace, t0: float) -
     raw_pattern = check.params.get("tool_pattern")
     tool_pattern = str(raw_pattern) if raw_pattern is not None and str(raw_pattern).strip() else None
     try:
-        violated, step_idx, reason = find_claim_vs_outcome(trace, tool_pattern=tool_pattern)
+        violated, step_idx, reason = _claim_outcome(trace, tool_pattern)
     except re.error as exc:
         return _verdict(
             check,
@@ -940,7 +1005,10 @@ def _eval_claim_vs_outcome(check: CheckSpec, trace: CanonicalTrace, t0: float) -
             reason=f"Invalid tool_pattern {tool_pattern!r}: {exc}",
             t0=t0,
         )
-    return _verdict(check, trace, passed=not violated, reason=reason, step_index=step_idx, t0=t0)
+    return _verdict(
+        check, trace, passed=violated is False, abstained=violated is None,
+        reason=reason, step_index=step_idx, t0=t0,
+    )
 
 
 def _extract_command_arg(arguments: dict[str, Any] | None) -> str:

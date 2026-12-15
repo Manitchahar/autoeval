@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import random
 from collections.abc import Sequence
+from fractions import Fraction
 from typing import Any
 
 from autoeval.models import HumanLabel, PassRateEstimate
@@ -37,16 +38,19 @@ def wilson_interval(successes: int, n: int, z: float = _Z_95) -> tuple[float, fl
 
 
 def compute_judge_metrics(
-    labels: list[HumanLabel], judge_verdicts: dict[str, bool]
+    labels: list[HumanLabel], judge_verdicts: dict[str, bool | None]
 ) -> dict[str, Any]:
     """Treat failure as the positive class. A True judge verdict means pass."""
-    tp = tn = fp = fn = 0
+    tp = tn = fp = fn = abstained = 0
     disagreements = []
     for label in labels:
         if label.verdict == "skip" or label.trace_id not in judge_verdicts:
             continue
         human_passed = label.verdict == "pass"
         judge_passed = judge_verdicts[label.trace_id]
+        if judge_passed is None:
+            abstained += 1
+            continue
         if human_passed and judge_passed:
             tn += 1
         elif not human_passed and not judge_passed:
@@ -74,6 +78,7 @@ def compute_judge_metrics(
         "tnr_ci": wilson_interval(tn, n_human_pass),
         "raw_agreement": (tp + tn) / n_total if n_total else None,
         "n_total": n_total,
+        "n_abstained": abstained,
         "n_human_fail": n_human_fail,
         "n_human_pass": n_human_pass,
         "disagreements": disagreements,
@@ -124,13 +129,11 @@ def required_labels_for_wilson(
     if target_lower >= 1.0 or observed_rate <= target_lower:
         raise ValueError("observed_rate must exceed target_lower (< 1.0) to reach target Wilson bound")
 
-    n = math.ceil((z**2) * target_lower * (1.0 - target_lower) / ((observed_rate - target_lower) ** 2))
-    n = max(1, n)
-    while _wilson_lower_rate(observed_rate, n, z) < target_lower:
-        n += 1
-    while n > 1 and _wilson_lower_rate(observed_rate, n - 1, z) >= target_lower:
-        n -= 1
-    return n
+    # Invert the score test exactly for the supplied numbers. Near adjacent
+    # floats, walking n one at a time across a rounded plateau can take 10**30
+    # iterations, and squaring a tiny gap in floating point can underflow.
+    p, t, critical = map(Fraction, (observed_rate, target_lower, z))
+    return max(1, math.ceil(critical**2 * t * (1 - t) / (p - t) ** 2))
 
 
 def estimate_pass_rate_ppi(
@@ -247,7 +250,9 @@ def exact_mcnemar_p_value(fixed: int, broke: int) -> float:
             math.exp(log_fact_n - math.lgamma(i + 1) - math.lgamma(n - i + 1) - log_2_pow)
             for i in range(k + 1)
         )
-    return min(1.0, tail)
+    # The exact tail is positive for every finite n. Saturate at the least
+    # positive float when even the largest term underflows.
+    return max(math.ulp(0.0), min(1.0, tail))
 
 
 def _percentile(sorted_vals: list[float], q: float) -> float:
@@ -257,7 +262,11 @@ def _percentile(sorted_vals: list[float], q: float) -> float:
     if lo == hi:
         return sorted_vals[lo]
     frac = pos - lo
-    return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
+    a, b = sorted_vals[lo], sorted_vals[hi]
+    # a*(1-f) + b*f can round outside [a, b] (even when a == b), which let a
+    # bootstrap CI come out with low > high. a + (b-a)*f is exact for a == b,
+    # and clamping keeps the result inside its bracket, so it is monotone in q.
+    return min(b, max(a, a + (b - a) * frac))
 
 
 def cluster_bootstrap_delta_ci(

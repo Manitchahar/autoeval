@@ -73,7 +73,7 @@ _STOPWORDS = {
     "after", "before", "only", "never", "always", "have", "has", "its", "their", "been",
 }
 _BOUND_QUOTE_RE = re.compile(
-    r"^(?P<tt>[\w.-]+)\.(?P<ta>[\w.]+)=\S+ > (?P<st>[\w.-]+?)\.(?P<sf>[\w.]+)=\S+$"
+    r"^(?P<tt>[\w./:-]+)\.(?P<ta>[\w.]+)=\S+ > (?P<st>[\w./:-]+?)\.(?P<sf>[\w.]+)=\S+$"
 )
 
 
@@ -195,7 +195,7 @@ def load_codebook(path: Path) -> list[dict[str, Any]]:
     """Load persisted axial codebook entries from YAML."""
     if not path.exists():
         return []
-    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    raw = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
     if raw is None:
         return []
     if isinstance(raw, dict):
@@ -229,10 +229,10 @@ def load_codebook(path: Path) -> list[dict[str, Any]]:
 def save_codebook(path: Path, entries: list[dict[str, Any]]) -> None:
     """Persist axial codebook entries cleanly to YAML."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    normalized: list[dict[str, Any]] = []
+    by_id: dict[str, dict[str, Any]] = {}
     for entry in entries:
         code_id = _normalize_rule_id(str(entry.get("code_id") or ""))
-        if not code_id:
+        if not code_id or code_id == "unknown_failure":
             continue
         aliases = list(
             dict.fromkeys(str(a) for a in (entry.get("aliases") or []) if str(a).strip())
@@ -240,16 +240,18 @@ def save_codebook(path: Path, entries: list[dict[str, Any]]) -> None:
         quotes = list(
             dict.fromkeys(str(q) for q in (entry.get("exemplar_quotes") or []) if str(q).strip())
         )[:5]
-        normalized.append(
-            {
-                "code_id": code_id,
-                "name": str(entry.get("name") or code_id.replace("_", " ").title()),
-                "description": str(entry.get("description") or ""),
-                "aliases": aliases,
-                "exemplar_quotes": quotes,
-            }
-        )
-    path.write_text(yaml.safe_dump(normalized, sort_keys=False), encoding="utf-8")
+        if code_id in by_id:
+            prev = by_id[code_id]
+            aliases = list(dict.fromkeys([*prev["aliases"], *aliases]))
+            quotes = list(dict.fromkeys([*prev["exemplar_quotes"], *quotes]))[:5]
+        by_id[code_id] = {
+            "code_id": code_id,
+            "name": str(entry.get("name") or code_id.replace("_", " ").title()),
+            "description": str(entry.get("description") or ""),
+            "aliases": aliases,
+            "exemplar_quotes": quotes,
+        }
+    path.write_text(yaml.safe_dump(list(by_id.values()), sort_keys=False), encoding="utf-8")
 
 
 def link_root_causes(findings: list[FailureFinding]) -> dict[str, dict[str, Any]]:
@@ -444,12 +446,17 @@ def _generic_questions(title: str, description: str, policy_text: str, quotes: l
 
 
 def _schema_for_tool(traces: list[CanonicalTrace] | None, rule_id: str) -> tuple[str, dict[str, Any]] | None:
-    slug = rule_id.removeprefix("tool_args_schema_violation").strip("_")
+    slug = rule_id.removeprefix("tool_args_schema_violation").strip("_") or "tool"
+    fallback: tuple[str, dict[str, Any]] | None = None
     for tr in traces or []:
         for d in tr.tool_definitions:
-            if re.sub(r"[^a-z0-9]+", "_", d.name.lower()) == slug and d.parameters:
-                return d.name, d.parameters
-    return None
+            d_slug = re.sub(r"[^a-z0-9]+", "_", d.name.lower()).strip("_") or "tool"
+            if d_slug == slug and isinstance(d.parameters, dict) and d.parameters:
+                if d.parameters.get("properties"):
+                    return d.name, d.parameters
+                if fallback is None:
+                    fallback = (d.name, d.parameters)
+    return fallback
 
 
 def _suggest_check_and_questions(
@@ -604,6 +611,8 @@ def _discover_via_llm(
     policy_text: str,
     budget_usd: float,
     llm_client: LLMClient,
+    *,
+    inspected_ids: list[str] | None = None,
 ) -> tuple[list[FailureFinding], float]:
     findings: list[FailureFinding] = []
     cumulative_cost = 0.0
@@ -636,6 +645,8 @@ def _discover_via_llm(
             temperature=0.0,
             response_json=True,
         )
+        if inspected_ids is not None:
+            inspected_ids.append(trace.trace_id)
         cumulative_cost += float(resp.cost_usd or 0.0)
 
         try:
@@ -1002,6 +1013,7 @@ def run_scan(
     harness_used = "demo"
 
     harness_name = getattr(harness, "name", "") if harness is not None else ""
+    inspected_pass2_ids: list[str] = []
     if budget_usd <= 0 or not pass2_traces or (harness is None and llm_client is None):
         harness_used = "offline"
     elif harness is not None and harness_name in _CODING_AGENT_HARNESSES:
@@ -1009,11 +1021,16 @@ def run_scan(
         llm_findings, llm_cost = _invoke_coding_harness(
             harness, pass2_traces, det_findings, policy_text, root
         )
+        inspected_pass2_ids = [t.trace_id for t in pass2_traces]
     else:
         active_client = llm_client or DemoLLMClient()
         harness_used = "demo" if isinstance(active_client, DemoLLMClient) else "api"
         llm_findings, llm_cost = _discover_via_llm(
-            pass2_traces, policy_text, budget_usd, active_client
+            pass2_traces,
+            policy_text,
+            budget_usd,
+            active_client,
+            inspected_ids=inspected_pass2_ids,
         )
 
     # Step 3: Cluster into ranked FailureModes
@@ -1036,7 +1053,7 @@ def run_scan(
         inspected_trace_ids=(
             [t.trace_id for t in redacted_traces]
             if harness_used == "offline"
-            else [t.trace_id for t in pass2_traces]
+            else inspected_pass2_ids
         ),
     )
     store.save_scan(summary)

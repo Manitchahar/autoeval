@@ -16,6 +16,8 @@ import jsonschema
 from autoeval.evaluators.primitives import (
     DEFAULT_EDIT_TOOLS_PATTERN,
     DEFAULT_VERIFY_TOOLS_PATTERN,
+    _ordered_tool_records,
+    _to_float,
     _tool_event_failed,
     find_claim_vs_outcome,
     find_edit_without_verify,
@@ -109,61 +111,6 @@ def _extract_dict(val: Any, text: str = "") -> dict[str, Any]:
         except (ValueError, TypeError):
             pass
     return {}
-
-
-def _to_float(val: Any) -> float | None:
-    if isinstance(val, bool) or val is None:
-        return None
-    if isinstance(val, (int, float)):
-        return float(val)
-    if isinstance(val, str):
-        try:
-            return float(val.strip().lstrip("$"))
-        except ValueError:
-            return None
-    return None
-
-
-def _ordered_tool_records(trace: CanonicalTrace) -> list[dict[str, Any]]:
-    """Collect tool calls/events in chronological order with fallback to message tool_calls."""
-    events = trace.effective_tool_events(redacted=False)
-    if events:
-        indexed = list(enumerate(events))
-        indexed.sort(key=lambda item: (item[1].step_index, item[0]))
-        return [
-            {
-                "step_index": ev.step_index,
-                "name": ev.name,
-                "arguments": ev.arguments,
-                "parse_error": ev.parse_error,
-                "result": ev.result,
-                "result_text": ev.result_text,
-                "is_error": ev.is_error,
-                "tool_call_id": ev.tool_call_id,
-                "event": ev,
-            }
-            for _, ev in indexed
-        ]
-
-    records: list[dict[str, Any]] = []
-    for msg in trace.effective_messages(redacted=False):
-        if msg.role != "assistant":
-            continue
-        for tc in msg.tool_calls:
-            records.append(
-                {
-                    "step_index": msg.step_index,
-                    "name": tc.name,
-                    "arguments": tc.arguments,
-                    "parse_error": tc.parse_error,
-                    "result": None,
-                    "result_text": "",
-                    "is_error": False,
-                    "tool_call_id": tc.id,
-                    "event": None,
-                }
-            )
-    return records
 
 
 def _scan_trace_core(
@@ -426,9 +373,10 @@ def _schema_violation_findings(trace: CanonicalTrace, records: list[dict[str, An
             jsonschema.validate(instance=rec["arguments"] or {}, schema=schemas[name])
         except jsonschema.ValidationError as exc:
             flagged.add(name)
+            slug = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_") or "tool"
             out.append(
                 {
-                    "rule_id": f"tool_args_schema_violation_{re.sub(r'[^a-z0-9]+', '_', name.lower())}",
+                    "rule_id": f"tool_args_schema_violation_{slug}",
                     "title": f"Arguments violate declared schema ({name})",
                     "summary": f"Tool '{name}' arguments failed its declared JSON schema: {exc.message}",
                     "evidence_quote": f"step {rec['step_index']}: {name}({_normalize_args(rec['arguments'])})",

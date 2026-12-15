@@ -25,7 +25,7 @@ from autoeval.generator.checks import (
     load_checks,
     save_checks,
 )
-from autoeval.llm import LLMResponse
+from autoeval.llm import LLMResponse, judge_backend_id
 from autoeval.models import (
     CanonicalTrace,
     ChecklistItem,
@@ -370,7 +370,7 @@ def test_pass_examples_prefer_inspected_clean_traces() -> None:
     preferred = _select_examples(mode, traces, {"bad"}, inspected_trace_ids={"bad", "inspected"})
     assert preferred[1] == {**preferred[1], "label": "pass", "trace_id": "inspected"}
     fallback = _select_examples(mode, traces, {"bad"}, inspected_trace_ids={"bad"})
-    assert fallback[1]["label"] == "pass"
+    assert [ex["label"] for ex in fallback] == ["fail"]
     checks = generate_checks_from_modes([mode], traces, inspected_trace_ids={"bad", "inspected"})
     assert checks.checks[0].examples[1]["trace_id"] == "inspected"
 
@@ -489,7 +489,10 @@ def test_sensitive_judge_passes_flips_and_validates_only_with_wilson_labels() ->
 
     calibrated = _tool_outcome_check(held_out_tpr=1.0, held_out_tnr=1.0, held_out_n=24,
                                      held_out_n_fail=12, held_out_n_pass=12)
-    ok = validate_checks(ChecksFile(checks=[calibrated]), _outcome_traces(), llm_client=_honest_outcome_judge())[0]
+    honest = _honest_outcome_judge()
+    calibrated.calibration.judge_fingerprint = calibrated.judge_fingerprint()
+    calibrated.calibration.judge_backend = judge_backend_id(honest)
+    ok = validate_checks(ChecksFile(checks=[calibrated]), _outcome_traces(), llm_client=honest)[0]
     assert ok["status"] == "validated" and "Zero-label challenges passed" in ok["reason"]
     assert ok["wilson_tpr_low"] > 0.7
 

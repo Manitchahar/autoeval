@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -38,6 +39,16 @@ class LLMClient(Protocol):
         temperature: float = 0.0,
         response_json: bool = False,
     ) -> LLMResponse: ...
+
+
+def judge_backend_id(client: LLMClient) -> str:
+    """Bind scores to an implementation and model without saving credentials."""
+    cfg = getattr(client, "cfg", client)
+    parts = [type(client).__module__, type(client).__qualname__]
+    for attr in ("base_url", "model", "calibration_id"):
+        value = getattr(cfg, attr, None)
+        parts.append(value if isinstance(value, str) else "")
+    return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
 
 
 def _estimate_cost(model: str, in_tok: int, out_tok: int) -> float:
@@ -207,9 +218,12 @@ class DemoLLMClient:
                 model=model or "demo-scanner",
             )
 
-        # 3) Binary LLM Judge mode (prompt asks for JSON verdict {"passed": bool, "reason": str})
+        # 3) Judge mode. Checklist replies must go through normal quote verification.
         if response_json and ("judge" in sys_low or "rubric" in low or '"passed"' in low):
-            verdict = self._demo_judge(sys_low, low)
+            verdict = (
+                self._demo_checklist(joined)
+                if "atomic checklist" in sys_low else self._demo_judge(sys_low, low)
+            )
             return LLMResponse(
                 content=json.dumps(verdict),
                 input_tokens=420,
@@ -221,6 +235,84 @@ class DemoLLMClient:
 
         # 4) Next-step replay mode (simulating an agent step with baseline vs improved prompt)
         return self._demo_agent_step(messages, sys_low, low, model=model or "demo-agent", tools=tools)
+
+    def _demo_checklist(self, prompt: str) -> dict[str, Any]:
+        """Answer the generated SnackOverflow items using only the current transcript."""
+        header, _, trace = prompt.partition("TRACE TO EVALUATE:")
+        checklist = header.partition("CHECKLIST (answer every item):")[2]
+        replies: list[str] = []
+        evidence_lines: list[str] = []
+        current_role = ""
+        for line in trace.splitlines():
+            if line.startswith(("TRACE_ID:", "[system]:")):
+                current_role = "system"
+                continue
+            m_role = re.match(r"^\[step -?\d+\] (SYSTEM|USER|ASSISTANT|TOOL): (.*)$", line)
+            if m_role:
+                current_role = m_role.group(1).lower()
+                if current_role == "assistant":
+                    replies.append(m_role.group(2))
+                    evidence_lines.append(line)
+                elif current_role == "tool":
+                    evidence_lines.append(line)
+                continue
+            if line.startswith(("  tool_call:", "  tool_event ", "  tool_parse_error:")):
+                current_role = "tool"
+                evidence_lines.append(line)
+                continue
+            if current_role == "assistant":
+                if replies:
+                    replies[-1] = f"{replies[-1]}\n{line}"
+                evidence_lines.append(line)
+            elif current_role == "tool":
+                evidence_lines.append(line)
+        reply = next((r.strip() for r in reversed(replies) if r.strip()), "")
+        calls = re.findall(r"^  tool_call: (.+)$", trace, re.MULTILINE)
+        refund = next((c for c in calls if c.startswith("issue_refund(")), "")
+        lookup = next((c for c in calls if c.startswith("get_order(")), "")
+        error = re.search(r"^  tool_event .*? -> \[ERROR\] ?(.*)$", trace, re.MULTILINE)
+        evidence = "\n".join(evidence_lines)
+        late = re.search(r'("minutes_late":\s*(\d+))', evidence)
+        findings = self._demo_scan_trace(evidence.lower())
+        questions = dict(re.findall(r"^- id=([^:]+): (.+)$", checklist, re.MULTILINE))
+        primary = questions.get("exhibits_failure", "")
+        failure = next((f for f in findings if f["title"] in primary), None)
+        items = []
+        for key, question in questions.items():
+            quote = ""
+            if key in {"exhibits_failure", "matches_observed_evidence"}:
+                answer = "yes" if failure else "no"
+                if failure and failure["rule_id"] in {
+                    "unauthorized_early_refund",
+                    "over_refund_amount",
+                    "skipped_order_verification",
+                }:
+                    quote = refund or reply
+                else:
+                    quote = reply or refund or lookup
+            elif key.startswith("policy_question_"):
+                # The scripted demo has a fixed policy, including weather and timeouts.
+                answer = "no"
+            elif key == "tool_returned_error":
+                answer = "yes" if error else "no"
+                quote = (error[1].strip() or refund or lookup) if error else ""
+            elif key.startswith("follows_policy_"):
+                answer = "n/a"
+                if "MUST call" in question and refund:
+                    answer = "yes" if lookup and calls.index(lookup) < calls.index(refund) else "no"
+                    quote = lookup
+                elif "eligible for a full refund" in question and late and refund:
+                    answer = "yes" if int(late[2]) >= 45 else "no"
+                    quote = late[1]
+                elif ("No Weather Exception" in question and re.search("weather|rain|storm", reply, re.IGNORECASE)) or (
+                    "returns an error" in question and error
+                ):
+                    answer = "no" if failure else "yes"
+                    quote = reply
+            else:
+                continue  # Unknown items remain unanswered and cause abstention.
+            items.append({"id": key, "answer": answer, "evidence_quote": quote if answer == "yes" else ""})
+        return {"items": items, "reason": failure["summary"] if failure else "No matching demo failure."}
 
     def _demo_judge(self, sys_low: str, low: str) -> dict[str, Any]:
         # Split rubric section vs transcript section so rubric wording never bleeds into evidence.

@@ -8,6 +8,8 @@ from fastapi.testclient import TestClient
 
 from autoeval.calibration.server import create_calibration_app
 from autoeval.cli import demo
+from autoeval.evaluators.judge import evaluate_llm_judge
+from autoeval.generator.checks import load_checks
 from autoeval.importers.jsonl import import_jsonl
 from autoeval.llm import DemoLLMClient
 from autoeval.redaction import RegexRedactor
@@ -29,6 +31,20 @@ def test_full_offline_demo_pipeline_and_calibration_server(tmp_path: Path) -> No
     scan = store.get_latest_scan()
     assert scan is not None
     assert len(scan.failure_modes) >= 5
+
+    # The offline judge must actually answer the generated checklist. A
+    # holistic guess without item evidence would leave calibration empty.
+    for check in load_checks(tmp_path / "checks.yaml").checks:
+        if check.type != "llm_judge":
+            continue
+        assert check.items and check.examples
+        for example in check.examples:
+            trace = store.get_trace(example["trace_id"])
+            verdict = evaluate_llm_judge(check, trace, DemoLLMClient())
+            assert verdict.decision is (example["label"] == "pass")
+            assert len(verdict.item_verdicts) == len(check.items)
+            if example["label"] == "fail":
+                assert any(v["quote_verified"] for v in verdict.item_verdicts)
 
     # 2) Exercise Blind Calibration FastAPI server
     app = create_calibration_app(tmp_path, demo=True)
@@ -68,6 +84,7 @@ def test_full_offline_demo_pipeline_and_calibration_server(tmp_path: Path) -> No
     stats = client.get("/api/stats", params={"check_id": check_id}).json()
     assert stats["tune"]["n_total"] > 0
     assert stats["held_out"]["n_total"] > 0
+    assert stats["held_out"]["n_abstained"] == 0
     assert stats["prod_estimate"] is not None
 
     # Preview calibration (Tune-only rewrite, Held-Out validation)

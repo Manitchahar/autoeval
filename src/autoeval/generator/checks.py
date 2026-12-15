@@ -304,9 +304,8 @@ def _select_examples(
 ) -> list[dict[str, Any]]:
     """One evidence-centred FAIL example plus the most comparable clean PASS contrast.
 
-    A trace that was never inspected during discovery is only "clean" because nobody looked,
-    so PASS contrasts prefer traces that were inspected and not flagged, falling back to any
-    unflagged trace only when no inspected one exists.
+    When discovery supplies inspection history, an uninspected trace cannot be a
+    PASS example. Direct callers without a scan may omit inspection history.
     """
     anchors = [q for q in mode.sample_quotes if q]
     fail_traces = [traces_by_id[tid] for tid in mode.trace_ids if tid in traces_by_id]
@@ -326,8 +325,7 @@ def _select_examples(
 
     clean = [tr for tid, tr in traces_by_id.items() if tid not in all_failing_trace_ids]
     if inspected_trace_ids is not None:
-        inspected_clean = [tr for tr in clean if tr.trace_id in inspected_trace_ids]
-        clean = inspected_clean or clean
+        clean = [tr for tr in clean if tr.trace_id in inspected_trace_ids]
     pass_trace: CanonicalTrace | None = None
     if clean:
         ref_tools = _tool_names(fail_traces[0]) if fail_traces else set()

@@ -226,6 +226,7 @@ def test_runner_does_not_swap_asymmetric_tpr_and_tnr(pairs, raw_percent, n_fail,
                 _judge(
                     calibration=JudgeCalibrationMeta(
                         held_out_tpr=failure_catch,
+                        judge_fingerprint=_judge().judge_fingerprint(),
                         held_out_tnr=pass_accuracy,
                         held_out_n=n_fail + n_pass,
                         held_out_n_fail=n_fail,
@@ -1052,7 +1053,7 @@ def test_replay_skips_traces_without_tool_definitions_even_when_marked_capable(o
         summary = run_step_replay(
             store,
             _regressions(traces),
-            ChecksFile(),
+            ChecksFile(checks=[CheckSpec(id="answer", name="Answer", type="regex", params={"pattern": "."})]),
             llm,
             k_trials=trials,
             evaluate_trace_fn=evaluate,
@@ -1119,7 +1120,8 @@ def _invoke_targeted_replay(outputs, target, *, include_target):
         traces = [_replayable_trace(f"trace-{i}", output) for i, output in enumerate(outputs)]
         store = AutoEvalStore(root=root)
         store.upsert_traces(traces)
-        save_checks(ChecksFile(), root / "checks.yaml")
+        check = CheckSpec(id="answer", name="Answer", type="regex", params={"pattern": "."})
+        save_checks(ChecksFile(checks=[check]), root / "checks.yaml")
         cases = [trace for i, trace in enumerate(traces) if include_target or i != target]
         save_regression_set(_regressions(cases), root / "regression_set.json")
         result = CliRunner().invoke(

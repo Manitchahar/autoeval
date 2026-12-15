@@ -21,7 +21,7 @@ from autoeval.calibration.labels import (
 )
 from autoeval.calibration.stats import compute_judge_metrics
 from autoeval.generator.checks import load_checks, save_checks
-from autoeval.llm import LLMClient
+from autoeval.llm import LLMClient, judge_backend_id
 from autoeval.models import CanonicalTrace, CheckSpec, HumanLabel, utc_now
 from autoeval.scanner.discovery import format_redacted_trace_summary
 
@@ -42,6 +42,9 @@ class CalibrationPreview(BaseModel):
     held_out_warning: str = ""
     old_rubric_version: int | None = None
     examples_hash: str | None = None
+    judge_fingerprint: str | None = None
+    judge_backend: str | None = None
+    tune_abstained: int = 0
     held_out_trace_ids: list[str] | None = None
 
 
@@ -165,7 +168,7 @@ def propose_calibration(
         verdicts = {}
         for label in split:
             result = evaluate_fn(check=spec, trace=traces_by_id[label.trace_id], llm_client=llm_client)
-            verdicts[label.trace_id] = result if isinstance(result, bool) else result.passed
+            verdicts[label.trace_id] = result if result is None or isinstance(result, bool) else result.decision
         return compute_judge_metrics(split, verdicts)
 
     new_rubric = check.rubric
@@ -179,7 +182,9 @@ def propose_calibration(
         before = score(check, held_out)
         disagreements = tune_metrics["disagreements"]
         after = before
-        if not disagreements:
+        if tune and tune_metrics["n_abstained"] == len(tune):
+            rationale = "Judge abstained on every Tune trace. Resolve these before applying calibration."
+        elif not disagreements:
             rationale = "The current rubric has no Tune disagreements to address."
         else:
             rewrite = _rewrite_rubric(check, disagreements, traces_by_id, llm_client, harness)
@@ -200,13 +205,17 @@ def propose_calibration(
         before_held_out=before, after_held_out=after,
         tune_disagreements_used=disagreements_used,
         improved_on_held_out=(
-            before_score is not None and after_score is not None and after_score > before_score
+            not before.get("n_abstained") and not after.get("n_abstained")
+            and before_score is not None and after_score is not None and after_score > before_score
         ),
         unified_diff=diff,
         held_out_evaluations=held_out_evaluations,
         held_out_warning=held_out_warning,
         old_rubric_version=check.calibration.rubric_version,
         examples_hash=check_examples_hash(check),
+        judge_fingerprint=check.judge_fingerprint(),
+        judge_backend=judge_backend_id(llm_client),
+        tune_abstained=tune_metrics["n_abstained"] if held_out else 0,
         held_out_trace_ids=[label.trace_id for label in held_out],
     )
 
@@ -233,6 +242,8 @@ def _apply_preview(checks_path: Path, check_id: str, preview: CalibrationPreview
         raise ValueError("The check changed after this calibration preview was created")
     if preview.examples_hash is not None and check_examples_hash(check) != preview.examples_hash:
         raise ValueError("The check changed after this calibration preview was created")
+    if preview.judge_fingerprint != check.judge_fingerprint():
+        raise ValueError("The check changed or this preview predates judge fingerprints. Re-run calibration.")
     if preview.held_out_trace_ids is not None and (
         check_example_trace_ids(check) & set(preview.held_out_trace_ids)
     ):
@@ -240,10 +251,16 @@ def _apply_preview(checks_path: Path, check_id: str, preview: CalibrationPreview
 
     n_fail = int(preview.after_held_out.get("n_human_fail") or 0)
     n_pass = int(preview.after_held_out.get("n_human_pass") or 0)
-    if preview.held_out_n <= 0 or (n_fail + n_pass) <= 0:
+    if preview.after_held_out.get("n_abstained"):
+        raise ValueError("Cannot apply calibration while the judge abstains on Held-Out traces.")
+    if preview.tune_n and preview.tune_abstained == preview.tune_n:
+        raise ValueError("Cannot apply calibration when the judge abstains on every Tune trace.")
+    if preview.held_out_n <= 0 or n_fail + n_pass != preview.held_out_n:
         raise ValueError("Cannot apply calibration without Held-Out measurements")
 
     check.rubric = preview.new_rubric
+    check.calibration.judge_fingerprint = check.judge_fingerprint()
+    check.calibration.judge_backend = preview.judge_backend
     check.calibration.rubric_version += 1
     check.calibration.held_out_tpr = preview.after_held_out["tpr"]
     check.calibration.held_out_tnr = preview.after_held_out["tnr"]

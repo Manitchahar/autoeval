@@ -11,7 +11,7 @@ from autoeval.evaluators import (
     format_trace_for_judge,
     run_evals,
 )
-from autoeval.llm import DemoLLMClient
+from autoeval.llm import DemoLLMClient, judge_backend_id
 from autoeval.models import (
     CanonicalTrace,
     ChecksFile,
@@ -329,6 +329,9 @@ def test_run_evals_strictly_separates_prod_and_regression_and_bias_correction(tm
             ),
         ]
     )
+    spec = single_calibrated.checks[0]
+    spec.calibration.judge_fingerprint = spec.judge_fingerprint()
+    spec.calibration.judge_backend = judge_backend_id(client)
     cal_summary = run_evals(store, single_calibrated, reg_set, client, prod_sample_size=10, seed=42)
     assert cal_summary.prod_pass_rate is not None
     assert cal_summary.prod_pass_rate.is_bias_corrected is True

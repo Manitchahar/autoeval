@@ -208,7 +208,12 @@ def quote_in_trace(quote: str, trace: CanonicalTrace, transcript: str | None = N
         return False
     fragments = [f.strip("\"' .") for f in re.split(r"\.\.\.|…", norm)]
     fragments = [f for f in fragments if f]
-    if not fragments or sum(len(f) for f in fragments) < _MIN_QUOTE_CHARS:
+    if (
+        not fragments
+        or sum(len(f) for f in fragments) < _MIN_QUOTE_CHARS
+        or max(len(f) for f in fragments) < _MIN_QUOTE_CHARS
+        or any(len(f) < 2 for f in fragments)
+    ):
         return False
     haystacks = _trace_haystacks(trace, transcript or format_trace_for_judge(trace))
     return all(any(frag in hay for hay in haystacks) for frag in fragments)
@@ -252,7 +257,7 @@ def _chat_json(llm_client: LLMClient, system_prompt: str, user_prompt: str) -> t
     )
     parsed: dict[str, Any] = {}
     try:
-        raw = json.loads(_strip_json_fences(resp.content))
+        raw = json.loads(_strip_json_fences(resp.content or ""))
         if isinstance(raw, dict):
             parsed = raw
     except (ValueError, TypeError):
@@ -301,7 +306,8 @@ def score_checklist(
     notes: list[str] = []
     scored: list[tuple[ChecklistItem, str]] = []
     for item in items:
-        answer = answers.get(item.id, "unknown")
+        raw_answer = answers.get(item.id, "unknown")
+        answer = raw_answer if raw_answer in ("yes", "no", "n/a") else "unknown"
         if item.needs_policy:
             if answer in ("yes", "unknown"):
                 abstained = True
@@ -374,7 +380,7 @@ def _evaluate_checklist(
         passed = _parse_bool(parsed.get("passed"))
         if passed is None:
             raise ValueError("Judge returned no checklist answers and no boolean verdict. Retry before scoring.")
-        reason = str(parsed.get("reason") or resp.content[:200] or "Judge returned no reason.")
+        reason = str(parsed.get("reason") or (resp.content or "")[:200] or "Judge returned no reason.")
         reason += " [checklist answers missing; holistic verdict unverified, abstaining]"
         return passed, True, reason, _parse_step(parsed.get("step_index")), [], resp
 
@@ -480,7 +486,7 @@ def evaluate_llm_judge(
         if verdict is None:
             raise ValueError("Judge returned no valid boolean verdict. Retry before scoring.")
         passed = verdict
-        reason = str(parsed.get("reason") or resp.content[:200] or "Judge returned no reason.")
+        reason = str(parsed.get("reason") or (resp.content or "")[:200] or "Judge returned no reason.")
         step_index = _parse_step(parsed.get("step_index"))
 
     warning = self_preference_warning(trace, _judge_model_name(llm_client, getattr(resp, "model", None)))

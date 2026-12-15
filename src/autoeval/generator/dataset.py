@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 
@@ -48,7 +49,16 @@ def _last_assistant_message(trace: CanonicalTrace) -> str:
 
 def _dedup_signature(trace: CanonicalTrace) -> tuple[tuple[str, ...], tuple[str, ...]]:
     user_norm = tuple(_normalize_text(m.content) for m in trace.effective_messages() if m.role == "user")
-    tool_seq = tuple(ev.name for ev in trace.effective_tool_events(redacted=True))
+    events = trace.effective_tool_events(redacted=True)
+    if events:
+        tool_seq = tuple(ev.name for ev in events)
+    else:
+        tool_seq = tuple(
+            tc.name
+            for m in trace.effective_messages(redacted=True)
+            if m.role == "assistant"
+            for tc in m.tool_calls
+        )
     return (user_norm, tool_seq)
 
 
@@ -178,7 +188,9 @@ def build_regression_set(
     trace_to_modes: dict[str, list[str]] = {}
     for m in target_modes:
         for tid in m.trace_ids:
-            trace_to_modes.setdefault(tid, []).append(m.mode_id)
+            modes_for_trace = trace_to_modes.setdefault(tid, [])
+            if m.mode_id not in modes_for_trace:
+                modes_for_trace.append(m.mode_id)
 
     all_flagged_ids: set[str] = set()
     for m in modes:
@@ -199,9 +211,18 @@ def build_regression_set(
     for tr in ordered_traces:
         # An identical question can have both a correct and a wrong completion.
         # Keep each recorded answer when the dataset supplies accepted references.
-        references = tuple(tr.metadata.get("expected_answers", []))
-        sig = (_dedup_signature(tr), tuple(sorted(trace_to_modes.get(tr.trace_id, []))),
-               references, _last_assistant_message(tr) if references else None)
+        raw_refs = tr.metadata.get("expected_answers")
+        references = (
+            json.dumps(raw_refs, sort_keys=True, default=str)
+            if "expected_answers" in tr.metadata
+            else None
+        )
+        sig = (
+            _dedup_signature(tr),
+            tuple(sorted(trace_to_modes.get(tr.trace_id, []))),
+            references,
+            _last_assistant_message(tr) if references is not None else None,
+        )
         if sig in seen_sigs:
             continue
         seen_sigs.add(sig)
@@ -235,17 +256,31 @@ def build_regression_set(
     def mode_capped(tr: CanonicalTrace) -> bool:
         return any(mode_counts.get(mid, 0) >= max_per_mode for mid in trace_to_modes.get(tr.trace_id, []))
 
-    # 1. Guarantee coverage of every target failure mode first
+    # 1. Guarantee coverage of every target failure mode first (without breaching max_per_mode)
     traces_by_id = {t.trace_id: t for t in traces}
     for mode in target_modes:
         if len(selected) >= max_cases:
             break
+        if mode_counts.get(mode.mode_id, 0) > 0:
+            continue
         # Prefer deduped trace first, else fallback to raw trace for mode coverage
-        candidate = next((t for t in failure_pool if mode.mode_id in trace_to_modes.get(t.trace_id, [])), None)
+        pool_candidates = [
+            t
+            for t in failure_pool
+            if mode.mode_id in trace_to_modes.get(t.trace_id, [])
+            and t.trace_id not in selected_ids
+            and not mode_capped(t)
+        ]
+        candidate = (
+            min(pool_candidates, key=lambda t: len(trace_to_modes.get(t.trace_id, [])))
+            if pool_candidates
+            else None
+        )
         if candidate is None:
             for tid in mode.trace_ids:
-                if tid in traces_by_id and tid not in selected_ids:
-                    candidate = traces_by_id[tid]
+                tr_raw = traces_by_id.get(tid)
+                if tr_raw is not None and tid not in selected_ids and not mode_capped(tr_raw):
+                    candidate = tr_raw
                     break
         if candidate is not None:
             add_case(candidate, "failure")
@@ -283,12 +318,23 @@ def build_regression_set(
         "claim_vs_outcome",
         "edit_without_verify",
         "near_duplicate_retry",
+        "max_tool_retries",
+        "tool_not_called_after",
+        "arg_lte_tool_field",
     }
     universal_ids = {
         c.id
         for c in checks.checks
         if c.mode_id is None
         or c.type in universal_types
+        # These guard a tool *if used*, including newly introduced calls. Keep
+        # mandatory calls and final-answer schemas scoped to the original mode.
+        or (
+            c.type in ("json_schema", "arg_matches")
+            and c.params.get("tool")
+            and not c.params.get("required")
+        )
+        or (c.type == "tool_sequence" and not c.params.get("sequence_regex"))
         or (c.type == "regex" and c.params.get("pattern") in (r"\S", r"\S+"))
     }
     all_check_ids = [c.id for c in checks.checks]

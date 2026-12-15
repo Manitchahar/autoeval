@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from autoeval.calibration.stats import cluster_bootstrap_delta_ci, exact_mcnemar_p_value
 
@@ -35,14 +35,6 @@ def _group_by_case(observations: list[Observation]) -> dict[str, list[Observatio
     return by_case
 
 
-def _obs_pass_at_k(obs: Observation) -> bool:
-    if obs.passed is None and not obs.flaky:
-        return False
-    if obs.trial_passes:
-        return any(obs.trial_passes)
-    return obs.passed is True
-
-
 def _case_pass_at_k(obs_list: list[Observation]) -> bool:
     """pass@k for a case: some single trial passed every check (exists t, forall c)."""
     if any(o.passed is None and not o.flaky for o in obs_list):
@@ -51,8 +43,8 @@ def _case_pass_at_k(obs_list: list[Observation]) -> bool:
     if len(lengths) == 1 and 0 not in lengths:
         k = lengths.pop()
         return any(all(o.trial_passes[t] for o in obs_list) for t in range(k))
-    # Legacy observations without aligned trial data: fall back to per-check outcomes.
-    return all(_obs_pass_at_k(o) for o in obs_list)
+    # Legacy runs have no trial alignment. Only unanimous passes are conclusive.
+    return all(o.passed is True for o in obs_list)
 
 
 def _obs_pass_pow_k(obs: Observation) -> bool:
@@ -115,7 +107,23 @@ class Measurement(BaseModel):
     observations: list[Observation]
     evidence: dict[str, dict] = Field(default_factory=dict)
     unverified_checks: list[str] = Field(default_factory=list)
-    trials: int = 1
+    trials: int = Field(default=1, ge=1)
+
+    @model_validator(mode="after")
+    def _validate_trial_evidence(self) -> Measurement:
+        for row in self.observations:
+            votes = row.trial_passes
+            if row.flaky and row.passed is not None:
+                raise ValueError("A flaky result cannot have a definite verdict.")
+            if not votes:  # Older measurements only stored the aggregate.
+                continue
+            if len(votes) != self.trials:
+                raise ValueError("Trial count differs from the saved check evidence.")
+            if row.passed is not None and any(v != row.passed for v in votes):
+                raise ValueError("Saved verdict contradicts the trial results.")
+            if row.flaky and len(set(votes)) == 1:
+                raise ValueError("Flaky checks require disagreeing trials.")
+        return self
 
     @property
     def pass_at_k(self) -> float:

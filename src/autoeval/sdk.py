@@ -19,7 +19,7 @@ from autoeval.generator.dataset import (
     save_regression_set,
 )
 from autoeval.importers.jsonl import import_jsonl, parse_trace_record
-from autoeval.llm import DemoLLMClient, LLMClient, build_llm_client
+from autoeval.llm import LLMClient, build_llm_client, judge_backend_id
 from autoeval.models import (
     CanonicalTrace,
     ChecksFile,
@@ -122,7 +122,7 @@ class AutoEval:
             by_id,
             policy_path=policy_path,
             policy_text=text,
-            inspected_trace_ids=set(scan.inspected_trace_ids or by_id),
+            inspected_trace_ids=set(scan.inspected_trace_ids),
         )
         if not checks.checks and all(
             t.messages and t.messages[-1].role == "assistant" and t.messages[-1].content.strip()
@@ -224,16 +224,15 @@ class AutoEval:
             "files": suite_lock.suite_hashes(self.root),
             "inputs": suite_lock.trace_digest(traces),
         }
-        if semantic:
-            identity["judge"] = (
-                type(client).__qualname__
-                if self._client or isinstance(client, DemoLLMClient)
-                else [self.cfg.api.base_url, self.cfg.api.model]
-            )
+        if client is not None:
+            identity["judge"] = judge_backend_id(client)
         digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
         from autoeval.validation import validate_checks
 
-        evidence = validate_checks(checks, self.store.list_traces())
+        # Run the same live probes as validate() with the client that actually
+        # scores this measurement. Offline calibration alone can hide a rejection.
+        active = checks.model_copy(update={"checks": [c for c in checks.checks if c.id in used_ids]})
+        evidence = validate_checks(active, self.store.list_traces(), client)
         unverified = [r["check_id"] for r in evidence if r["status"] != "validated"]
         rows = []
         details = {}
@@ -307,7 +306,7 @@ class AutoEval:
                             "Missing measurement or tool evidence"
                             if missing
                             else (
-                                "Judge abstained: "
+                                ("Judge abstained: " if check.type == "llm_judge" else "Inconclusive: ")
                                 + self.redactor.redact_text(abstained.reason, RedactionState())[:220]
                                 if abstained and not flaky
                                 else reason

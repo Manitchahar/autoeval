@@ -355,6 +355,7 @@ def test_runner_honors_applicable_check_ids_and_surfaces_per_check_calibration(t
             held_out_n_pass=10,
         ),
     )
+    judge_check.calibration.judge_fingerprint = judge_check.judge_fingerprint()
     verdicts = [
         CheckVerdict(trace_id=f"tr-{i}", check_id="chk_yes", passed=True) for i in range(10)
     ] + [

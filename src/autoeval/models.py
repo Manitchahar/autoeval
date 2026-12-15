@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -197,6 +199,8 @@ class JudgeCalibrationMeta(BaseModel):
     total_labels: int = 0
     rubric_version: int = 1
     calibrated_at: datetime | None = None
+    judge_fingerprint: str | None = None
+    judge_backend: str | None = None
 
 
 class ChecklistItem(BaseModel):
@@ -251,6 +255,16 @@ class CheckSpec(BaseModel):
     examples: list[dict[str, Any]] = Field(default_factory=list)
     items: list[ChecklistItem] = Field(default_factory=list)
     calibration: JudgeCalibrationMeta = Field(default_factory=JudgeCalibrationMeta)
+
+    def judge_fingerprint(self) -> str:
+        """Identify the prompt and scoring rules independently of measured accuracy."""
+        spec = self.model_dump(mode="json", include={"name", "description", "rubric", "examples", "items"})
+        return hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()
+
+    def calibration_is_current(self, backend: str | None = None) -> bool:
+        return self.calibration.judge_fingerprint == self.judge_fingerprint() and (
+            backend is None or self.calibration.judge_backend == backend
+        )
 
 
 class ChecksFile(BaseModel):
@@ -312,6 +326,11 @@ class CheckVerdict(BaseModel):
     rubric_version: int = 1
     abstained: bool = False
     item_verdicts: list[dict[str, Any]] = Field(default_factory=list)
+
+    @property
+    def decision(self) -> bool | None:
+        """A provisional score is not a decision when the evaluator abstains."""
+        return None if self.abstained else self.passed
 
 
 class PassRateEstimate(BaseModel):

@@ -1218,7 +1218,7 @@ function renderStats() {
   const inconclusive = hasCI && pe.ci_high - pe.ci_low > 0.5;
   const ciRange = hasCI ? `${Math.round(pe.ci_low * 100)}–${pct(pe.ci_high)}` : "";
   const prodCell = !pe
-    ? `<div class="cell k-pr"><div class="cell-l">Est. pass rate</div><div class="cell-v na">—</div><div class="cell-s">no production sample</div></div>`
+    ? `<div class="cell k-pr"><div class="cell-l">Est. pass rate</div><div class="cell-v na">—</div><div class="cell-s">${st.prod_abstained ? "estimate withheld" : "no production sample"}</div></div>`
     : inconclusive
       ? `<div class="cell k-pr" title="The 95% interval spans more than 50 points, so the estimate can't be acted on yet"><div class="cell-l">Est. pass rate</div>
         <div class="cell-v inc">Inconclusive</div>
@@ -1237,11 +1237,13 @@ function renderStats() {
 
     ${total === 0 ? `<div class="alert">${icon("alert")}<span class="grow">No labels yet. Label about ${tgt} traces in Blind Review.</span><button class="btn" id="go-review">Start labeling <kbd>1</kbd></button></div>`
       : lowN ? `<div class="alert">${icon("alert")}<span class="grow">Small held-out sample (n=${hoN}). Keep labeling toward ${tgt}.</span></div>` : ""}
+    ${ho.n_abstained || st.tune?.n_abstained ? `<div class="alert">${icon("alert")}<span class="grow">The judge abstained on ${ho.n_abstained || 0} Held-Out and ${st.tune?.n_abstained || 0} Tune traces. Accuracy only includes scored traces.</span></div>` : ""}
+    ${st.prod_abstained ? `<div class="alert">${icon("alert")}<span class="grow">Production estimate withheld because the judge abstained on ${plural(st.prod_abstained, "trace")}.</span></div>` : ""}
     ${st.judge_errors?.count ? `<div class="alert">${icon("alert")}<span class="grow">${plural(st.judge_errors.count, "unscored judge error")} excluded.</span></div>` : ""}
 
     <div class="ledger">
       <div class="lg-h g-ho">Held-Out <span>(${plural(hoN, "trace")})</span></div>
-      <div class="lg-h g-pr">Production <span>(${pe ? `n=${int(pe.n_evaluated)}${pe.population_n ? ` of ${int(pe.population_n)}` : ""} traces` : "no sample"})</span></div>
+      <div class="lg-h g-pr">Production <span>(${pe ? `n=${int(pe.n_evaluated)}${pe.population_n ? ` of ${int(pe.population_n)}` : ""} traces` : st.prod_abstained ? plural(st.prod_abstained, "abstention") : "no sample"})</span></div>
       <div class="lg-h g-lb">Labels <span>(all splits)</span></div>
       ${rateCell("k-tpr", "Catch rate", "TPR", ho.tpr, ho.tpr_ci, ho.n_human_fail ? `<b>${ho.tp ?? 0}</b>/${ho.n_human_fail} fails caught` : "needs fail labels")}
       ${rateCell("k-tnr", "Pass accuracy", "TNR", ho.tnr, ho.tnr_ci, ho.n_human_pass ? `<b>${ho.tn ?? 0}</b>/${ho.n_human_pass} passes correct` : "needs pass labels")}
@@ -1298,8 +1300,8 @@ function calibrateHTML(st) {
       ${S.editing ? `<textarea class="edit" id="rubric-edit" spellcheck="false" aria-label="Rubric">${esc(p.new_rubric)}</textarea>` : `<div class="diff">${S.diffMode === "split" ? splitDiffHTML(p.old_rubric, p.new_rubric) : unifiedDiffHTML(p)}</div>`}
     </div>
     ${p.held_out_warning ? `<div class="cal-note"><span class="warn">${icon("alert")}${esc(p.held_out_warning)}</span></div>` : ""}
-    <div class="cal-foot"><span class="cal-note">${improved ? `<span class="ok">${icon("check")}Improved on Held-Out</span><span>Applying writes the rubric, bumps its version and records held-out TPR/TNR.</span>` : `<span class="warn">${icon("alert")}No Held-Out improvement</span><span>You can still apply it, but the judge didn't get measurably better.</span>`}</span>
-      <button class="btn ${improved ? "primary" : ""}" id="apply" ${S.applying ? "disabled" : ""}>${S.applying ? `<span class="spin"></span>Writing` : `${icon("check")}Apply to checks.yaml`}</button></div>
+    <div class="cal-foot"><span class="cal-note">${a.n_abstained ? `<span class="warn">${icon("alert")}The judge abstained on ${plural(a.n_abstained, "Held-Out trace")}. Edit the rubric or rerun calibration before applying.</span>` : improved ? `<span class="ok">${icon("check")}Improved on Held-Out</span><span>Applying writes the rubric, bumps its version and records held-out TPR/TNR.</span>` : `<span class="warn">${icon("alert")}No Held-Out improvement</span><span>You can still apply it, but the judge didn't get measurably better.</span>`}</span>
+      <button class="btn ${improved ? "primary" : ""}" id="apply" ${S.applying || (a.n_abstained && !S.editing) ? "disabled" : ""}>${S.applying ? `<span class="spin"></span>Writing` : `${icon("check")}Apply to checks.yaml`}</button></div>
   </section>`;
 }
 

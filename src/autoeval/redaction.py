@@ -40,7 +40,7 @@ class RedactionState:
         """Advance counters past placeholders already present (e.g. import-time redactions)."""
         for match in _PLACEHOLDER_RE.finditer(text):
             label, _, idx = match.group(0)[1:-1].rpartition("_")
-            if label and idx.isdigit():
+            if label and idx.isdigit() and len(idx) <= 18:
                 self._counters[label] = max(self._counters.get(label, 0), int(idx))
 
 
@@ -66,15 +66,21 @@ _SECRET_RE = re.compile(
     r"pk-lf-[A-Za-z0-9-]{12,}|sk-lf-[A-Za-z0-9-]{12,}|AIza[0-9A-Za-z_-]{20,}|"
     r"Bearer\s+[A-Za-z0-9._-]{20,})(?![A-Za-z0-9_-])"
 )
-_SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
-_CARD_RE = re.compile(r"(?<![0-9])[0-9](?:[ -]?[0-9]){12,18}(?![0-9])")
+_SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b", re.ASCII)
+_CARD_RE = re.compile(
+    r"(?P<uuid>\b[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\b)"
+    r"|(?<![0-9])[0-9](?:[ -]?[0-9]){12,18}(?![0-9])",
+    re.IGNORECASE,
+)
 _PHONE_RE = re.compile(
-    r"(?<!\w)(?:\+?\d{1,3}[\s.-]?)?(?:\(\d{3}\)[\s.-]?|\d{3}[\s.-])\d{3}[\s.-]\d{4}(?!\w)"
+    r"(?<!\w)(?:\+?\d{1,3}[\s.-]?)?(?:\(\d{3}\)[\s.-]?|\d{3}[\s.-])\d{3}[\s.-]\d{4}(?!\w)",
+    re.ASCII,
 )
 _IP_RE = re.compile(
-    r"\b(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\b"
+    r"\b(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\b",
+    re.ASCII,
 )
-_PLACEHOLDER_RE = re.compile(r"<[A-Z0-9_]+_[1-9]\d*>")
+_PLACEHOLDER_RE = re.compile(r"<[A-Z0-9_]+_[1-9]\d*>", re.ASCII)
 
 
 class RegexRedactor:
@@ -96,6 +102,8 @@ class RegexRedactor:
 
         def _card_sub(match: re.Match[str]) -> str:
             raw = match.group(0)
+            if match.group("uuid"):
+                return raw
             digits = re.sub(r"[^0-9]", "", raw)
             if _luhn_valid(digits):
                 return state.token_for("CARD", digits)
@@ -109,14 +117,21 @@ class RegexRedactor:
         out = _IP_RE.sub(lambda m: state.token_for("IP", m.group(0)), out)
 
         for label, pattern in self._custom:
-            out = pattern.sub(
-                lambda m, lbl=label: (
-                    m.group(0)
-                    if _PLACEHOLDER_RE.fullmatch(m.group(0))
-                    else state.token_for(lbl, m.group(0))
-                ),
-                out,
-            )
+            protected = [pm.span() for pm in _PLACEHOLDER_RE.finditer(out)]
+
+            def _custom_sub(
+                m: re.Match[str],
+                lbl: str = label,
+                spans: list[tuple[int, int]] = protected,
+            ) -> str:
+                start, end = m.span()
+                if start == end:
+                    return m.group(0)
+                if any(start < p_end and end > p_start for p_start, p_end in spans):
+                    return m.group(0)
+                return state.token_for(lbl, m.group(0))
+
+            out = pattern.sub(_custom_sub, out)
 
         return out
 
@@ -141,6 +156,19 @@ def _redact_obj(obj: Any, redactor: Redactor, state: RedactionState) -> Any:
     return obj
 
 
+def _reserve_obj_placeholders(obj: Any, state: RedactionState) -> None:
+    if isinstance(obj, str):
+        state.reserve_placeholders(obj)
+    elif isinstance(obj, list):
+        for item in obj:
+            _reserve_obj_placeholders(item, state)
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(k, str):
+                state.reserve_placeholders(k)
+            _reserve_obj_placeholders(v, state)
+
+
 def redact_trace(
     trace: CanonicalTrace,
     redactor: Redactor | None = None,
@@ -154,6 +182,25 @@ def redact_trace(
 
     active_redactor = redactor or RegexRedactor()
     state = state if state is not None else RedactionState()
+
+    for msg in trace.messages:
+        state.reserve_placeholders(msg.content)
+        for tc in msg.tool_calls:
+            _reserve_obj_placeholders(tc.arguments, state)
+            if tc.raw_arguments:
+                state.reserve_placeholders(tc.raw_arguments)
+            if tc.parse_error:
+                state.reserve_placeholders(tc.parse_error)
+    for ev in trace.tool_events:
+        _reserve_obj_placeholders(ev.arguments, state)
+        _reserve_obj_placeholders(ev.result, state)
+        state.reserve_placeholders(ev.result_text)
+        if ev.raw_arguments:
+            state.reserve_placeholders(ev.raw_arguments)
+        if ev.parse_error:
+            state.reserve_placeholders(ev.parse_error)
+        if ev.error_message:
+            state.reserve_placeholders(ev.error_message)
 
     redacted_msgs: list[Message] = []
     for msg in trace.messages:

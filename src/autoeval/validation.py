@@ -36,7 +36,7 @@ from autoeval.calibration.stats import wilson_interval
 from autoeval.coding_agent_challenges import CODING_AGENT_CASE_BUILDERS
 from autoeval.evaluators.judge import evaluate_llm_judge
 from autoeval.evaluators.primitives import evaluate_primitive
-from autoeval.llm import LLMClient
+from autoeval.llm import LLMClient, judge_backend_id
 from autoeval.models import (
     CanonicalTrace,
     ChecklistItem,
@@ -211,9 +211,10 @@ def _num(val: Any) -> float | None:
     if isinstance(val, bool) or val is None:
         return None
     try:
-        return float(val)
-    except (TypeError, ValueError):
+        num = float(val)
+    except (TypeError, ValueError, OverflowError):
         return None
+    return num if math.isfinite(num) else None
 
 
 def _final_text(trace: CanonicalTrace) -> str | None:
@@ -229,6 +230,8 @@ def _cases_tool_called(check: CheckSpec, real: list[CanonicalTrace]) -> list[Cas
     tool = str(p.get("tool", ""))
     before = p.get("before_tool")
     min_count = int(_num(p.get("min_count", 1)) or 1)
+    if min_count < 1 or min_count > 1000:
+        return []
     lookup = [{"name": tool, "args": {}, "result": {"status": "ok"}}] * min_count
     action = [{"name": str(before), "args": {}, "result": {"status": "ok"}}] if before else []
     cases: list[Case] = [
@@ -425,8 +428,9 @@ def _sample_from_schema(schema: dict[str, Any]) -> dict[str, Any]:
         typ = (props.get(key) or {}).get("type")
         if isinstance(typ, list):
             typ = typ[0] if typ else None
-        if "enum" in (props.get(key) or {}):
-            out[key] = props[key]["enum"][0]
+        enum_vals = (props.get(key) or {}).get("enum")
+        if isinstance(enum_vals, list) and enum_vals:
+            out[key] = enum_vals[0]
         else:
             out[key] = _DEFAULT_FOR.get(str(typ), "x")
     return out
@@ -631,6 +635,11 @@ def _cases_no_tool_errors(check: CheckSpec, real: list[CanonicalTrace]) -> list[
             _synthetic([{"name": tool, "args": {}, "parse_error": "Expecting value"}]),
             "mutation: argument parse error",
         ),
+        (
+            False,
+            _synthetic([{"name": tool, "result": {"exit_code": "1"}}]),
+            "mutation: string nonzero exit code",
+        ),
     ]
     for tr in real:
         if tr.tool_events and evaluate_primitive(check, tr).passed:
@@ -708,6 +717,8 @@ def _observe(check: CheckSpec, traces: list[CanonicalTrace]) -> tuple[int, str |
             verdict = evaluate_primitive(check, tr)
         except Exception as exc:  # noqa: BLE001 - a crashing check is itself the finding
             return failures, f"check raised {type(exc).__name__}: {exc}"
+        if verdict.abstained:
+            continue
         if not verdict.passed:
             if verdict.reason.startswith(_CONFIG_ERROR_MARKERS):
                 return failures, verdict.reason
@@ -747,7 +758,15 @@ def _unobserved_paths(check: CheckSpec, traces: list[CanonicalTrace]) -> list[st
 def _validate_primitive(check: CheckSpec, traces: list[CanonicalTrace]) -> dict[str, Any]:
     sample = _synthetic()
     sample.metadata["expected_answers"] = ["All set."]
-    probe = evaluate_primitive(check, sample)
+    try:
+        probe = evaluate_primitive(check, sample)
+    except Exception as exc:  # noqa: BLE001 - a crashing check is itself the finding
+        return _result(
+            check,
+            "rejected",
+            f"Misconfigured check: check raised {type(exc).__name__}: {exc}",
+            observed_traces=len(traces),
+        )
     if not probe.passed and probe.reason.startswith(_CONFIG_ERROR_MARKERS):
         return _result(
             check, "rejected", f"Misconfigured check: {probe.reason}", observed_traces=len(traces)
@@ -766,15 +785,15 @@ def _validate_primitive(check: CheckSpec, traces: list[CanonicalTrace]) -> dict[
     for expect_pass, trace, label in cases:
         try:
             verdict = evaluate_primitive(check, trace)
-            got = verdict.passed
+            got = None if verdict.abstained else verdict.passed
         except Exception as exc:  # noqa: BLE001
             got, label = (not expect_pass), f"{label} (raised {type(exc).__name__})"
         if expect_pass:
             c_total += 1
-            c_passed += int(got)
+            c_passed += int(got is True)
         else:
             m_total += 1
-            m_caught += int(not got)
+            m_caught += int(got is False)
         if got != expect_pass:
             wrong.append(label)
     counts = {
@@ -875,14 +894,19 @@ def _held_out_assessment(check: CheckSpec) -> tuple[str | None, str, dict[str, A
     and a point estimate below MIN_HELD_OUT_RATE. ``None`` means not enough evidence yet.
     """
     cal = check.calibration
+    if cal.judge_fingerprint is not None and not check.calibration_is_current():
+        return "rejected", "Judge changed after calibration. Recalibrate this check.", {}
     tpr = cal.held_out_tpr
     tnr = cal.held_out_tnr
+    if cal.held_out_n < 0 or cal.held_out_n_fail < 0 or cal.held_out_n_pass < 0:
+        return "rejected", "Inconsistent held-out calibration metadata.", {}
     has_labels = tpr is not None and tnr is not None and cal.held_out_n > 0
     legacy_fail, legacy_pass = cal.held_out_n_fail, cal.held_out_n_pass
     if has_labels and legacy_fail == 0 and legacy_pass == 0:
-        # Pre-split metadata stored only held_out_n: assume a balanced split, as runner does.
-        legacy_fail = cal.held_out_n // 2
-        legacy_pass = cal.held_out_n - legacy_fail
+        return None, "No held-out class counts. Recalibrate this check.", {
+            "labels_needed_fail": MIN_HELD_OUT_PER_CLASS,
+            "labels_needed_pass": MIN_HELD_OUT_PER_CLASS,
+        }
     if has_labels and (
         legacy_fail < 0
         or legacy_pass < 0
@@ -906,6 +930,8 @@ def _held_out_assessment(check: CheckSpec) -> tuple[str | None, str, dict[str, A
     }
     if not has_labels:
         return None, "", stats
+    if cal.judge_fingerprint is None:
+        return None, "No judge fingerprint. Recalibrate this check.", stats
     stats.update(
         held_out_failures=n_fail,
         held_out_caught=caught,
@@ -1004,29 +1030,41 @@ def _id_mapping(trace: CanonicalTrace) -> dict[str, str]:
         for tc in msg.tool_calls:
             _collect_ids(tc.arguments, found)
     mapping: dict[str, str] = {}
-    for idx, val in enumerate(dict.fromkeys(str(v) for v in found)):
+    unique = list(dict.fromkeys(str(v) for v in found))
+    used: set[str] = set(unique)
+    for idx, val in enumerate(unique):
         if len(val) < 3 or not re.search(r"[A-Za-z0-9]", val):
             continue
-        if val.isdigit():
-            mapping[val] = str(int(val) + 7919)
+        if val.isascii() and val.isdigit():
+            n = int(val) + 7919
+            while str(n) in used:
+                n += 7919
+            candidate = str(n)
+            mapping[val] = candidate
+            used.add(candidate)
             continue
         match = re.match(r"^([A-Za-z]+[-_#:])", val)
-        mapping[val] = f"{match.group(1) if match else 'ID-'}{73100 + idx}"
+        prefix = match.group(1) if match else "ID-"
+        seq = 73100 + idx
+        while f"{prefix}{seq}" in used:
+            seq += 1
+        candidate = f"{prefix}{seq}"
+        mapping[val] = candidate
+        used.add(candidate)
     return mapping
 
 
-def _replace_ids(value: Any, mapping: dict[str, str], patterns: list[tuple[re.Pattern[str], str]]) -> Any:
+def _replace_ids(value: Any, mapping: dict[str, str], pattern: re.Pattern[str]) -> Any:
     if isinstance(value, dict):
-        return {k: _replace_ids(v, mapping, patterns) for k, v in value.items()}
+        return {k: _replace_ids(v, mapping, pattern) for k, v in value.items()}
     if isinstance(value, list):
-        return [_replace_ids(v, mapping, patterns) for v in value]
+        return [_replace_ids(v, mapping, pattern) for v in value]
     if isinstance(value, bool):
         return value
     if isinstance(value, int) and str(value) in mapping:
         return int(mapping[str(value)])
     if isinstance(value, str):
-        for pat, new in patterns:
-            value = pat.sub(new, value)
+        return pattern.sub(lambda m: mapping[m.group(0)], value)
     return value
 
 
@@ -1035,25 +1073,23 @@ def _rename_ids_variant(trace: CanonicalTrace) -> CanonicalTrace | None:
     mapping = _id_mapping(trace)
     if not mapping:
         return None
-    patterns = [
-        (re.compile(rf"(?<![A-Za-z0-9]){re.escape(old)}(?![A-Za-z0-9])"), new)
-        for old, new in sorted(mapping.items(), key=lambda kv: -len(kv[0]))
-    ]
+    alt = "|".join(re.escape(old) for old in sorted(mapping, key=len, reverse=True))
+    pattern = re.compile(rf"(?<![A-Za-z0-9])(?:{alt})(?![A-Za-z0-9])")
     out = _clone(trace, "rename_ids")
     for msg in out.messages:
-        msg.content = _replace_ids(msg.content, mapping, patterns)
+        msg.content = _replace_ids(msg.content, mapping, pattern)
         for tc in msg.tool_calls:
-            tc.arguments = _replace_ids(tc.arguments, mapping, patterns)
+            tc.arguments = _replace_ids(tc.arguments, mapping, pattern)
             if tc.raw_arguments:
-                tc.raw_arguments = _replace_ids(tc.raw_arguments, mapping, patterns)
+                tc.raw_arguments = _replace_ids(tc.raw_arguments, mapping, pattern)
     for ev in out.tool_events:
-        ev.arguments = _replace_ids(ev.arguments, mapping, patterns)
-        ev.result = _replace_ids(ev.result, mapping, patterns)
-        ev.result_text = _replace_ids(ev.result_text, mapping, patterns)
+        ev.arguments = _replace_ids(ev.arguments, mapping, pattern)
+        ev.result = _replace_ids(ev.result, mapping, pattern)
+        ev.result_text = _replace_ids(ev.result_text, mapping, pattern)
         if ev.error_message:
-            ev.error_message = _replace_ids(ev.error_message, mapping, patterns)
+            ev.error_message = _replace_ids(ev.error_message, mapping, pattern)
         if ev.raw_arguments:
-            ev.raw_arguments = _replace_ids(ev.raw_arguments, mapping, patterns)
+            ev.raw_arguments = _replace_ids(ev.raw_arguments, mapping, pattern)
     return out
 
 
@@ -1074,7 +1110,10 @@ def _independent(a: ToolEvent, b: ToolEvent) -> bool:
     for src, dst in ((a, b), (b, a)):
         values: list[Any] = []
         _collect_values(dst.arguments, values)
-        if any(len(str(v)) >= 3 and str(v) in (src.result_text or "") for v in values):
+        src_text = src.result_text or (
+            json.dumps(src.result, ensure_ascii=False) if src.result is not None else ""
+        )
+        if any(len(str(v)) >= 3 and str(v) in src_text for v in values):
             return False  # dst consumed src's output: the calls are ordered by data flow
     return True
 
@@ -1083,23 +1122,28 @@ def _reorder_tools_variant(trace: CanonicalTrace) -> CanonicalTrace | None:
     """Swap the first pair of adjacent, independent, successful read-only tool calls."""
     events = trace.tool_events
     ro = [i for i, ev in enumerate(events) if _READ_ONLY_RE.match(ev.name) and not ev.is_error]
+
+    def _same_turn(i: int, j: int) -> bool:
+        lo, hi = min(events[i].step_index, events[j].step_index), max(
+            events[i].step_index, events[j].step_index
+        )
+        return not any(
+            lo < m.step_index < hi
+            and (m.role == "user" or (m.role == "assistant" and m.content.strip()))
+            for m in trace.messages
+        )
+
     pair = next(
         (
             (i, j)
             for i, j in itertools.pairwise(ro)
-            if j == i + 1 and _independent(events[i], events[j])
+            if j == i + 1 and _independent(events[i], events[j]) and _same_turn(i, j)
         ),
         None,
     )
     if pair is None:
         return None
     i, j = pair
-    lo, hi = events[i].step_index, events[j].step_index
-    if any(
-        lo < m.step_index < hi and (m.role == "user" or (m.role == "assistant" and m.content.strip()))
-        for m in trace.messages
-    ):
-        return None  # the calls sit in different turns: swapping them rewrites the conversation
     out = _clone(trace, "reorder_tools")
     evs = out.tool_events
     a, b = evs[i], evs[j]
@@ -1271,12 +1315,16 @@ def _judge_challenges(
     invariance_rate = sum(r["ok"] for r in inv) / len(inv) if inv else None
     sensitivity_rate = sum(r["ok"] for r in sens) / len(sens) if sens else None
     order_flip_rate = sum(not r["ok"] for r in order) / len(order) if order else None
-    failed = (invariance_rate is not None and invariance_rate < MIN_INVARIANCE_RATE) or (
-        sensitivity_rate is not None and sensitivity_rate < MIN_SENSITIVITY_RATE
+    baseline_failed = any(r["probe"] == "baseline" and r["ok"] is False for r in records)
+    failed = (
+        baseline_failed
+        or (invariance_rate is not None and invariance_rate < MIN_INVARIANCE_RATE)
+        or (sensitivity_rate is not None and sensitivity_rate < MIN_SENSITIVITY_RATE)
     )
     status = "failed" if failed else ("passed" if inv or sens else "not_applicable")
     return {
         "zero_label_challenges": status,
+        "observed_both_decisions": len(set(verdicts.values())) == 2 or any(r["ok"] for r in sens),
         "invariance_rate": invariance_rate,
         "sensitivity_rate": sensitivity_rate,
         "order_flip_rate": order_flip_rate,
@@ -1317,9 +1365,14 @@ def _validate_judge(
             m_total = m_caught = c_total = c_passed = 0
             wrong: list[str] = []
             for label, tr in labelled:
-                verdict = evaluate_llm_judge(check, tr, llm_client)
-                # An abstention on a labelled example is a miss whichever way it was labelled.
-                got = None if verdict.abstained else verdict.passed
+                err_suffix = ""
+                try:
+                    verdict = evaluate_llm_judge(check, tr, llm_client)
+                    # An abstention on a labelled example is a miss whichever way it was labelled.
+                    got = None if verdict.abstained else verdict.passed
+                except Exception as exc:  # noqa: BLE001 - a crashing judge on an example is a miss
+                    got = None
+                    err_suffix = f" (raised {type(exc).__name__})"
                 if got is not None:
                     baseline[tr.trace_id] = got
                 if label == "pass":
@@ -1329,7 +1382,7 @@ def _validate_judge(
                     m_total += 1
                     m_caught += int(got is False)
                 if got != (label == "pass"):
-                    wrong.append(f"{label} example {tr.trace_id}")
+                    wrong.append(f"{label} example {tr.trace_id}{err_suffix}")
             counts.update(
                 example_failures=m_total,
                 examples_caught=m_caught,
@@ -1369,6 +1422,15 @@ def _validate_judge(
         else ""
     )
     if held_status == "validated":
+        if llm_client is not None:
+            if not check.calibration_is_current(judge_backend_id(llm_client)):
+                return _result(check, "inconclusive", "Recalibrate with the active judge backend.", **counts)
+            if not challenge.get("observed_both_decisions"):
+                return _result(
+                    check, "inconclusive",
+                    "Live probes could not distinguish this judge from a constant. "
+                    "Include both passing and failing traces.", **counts,
+                )
         return _result(check, "validated", f"{held_reason} {zl_note}".strip(), **counts)
 
     parts: list[str] = []
@@ -1490,7 +1552,8 @@ def promote_checklist_items_to_primitives(
                 if answer not in ("yes", "no"):
                     continue
                 compared += 1
-                if evaluate_primitive(cand, tr).passed == _item_ok(item, answer):
+                prim_verdict = evaluate_primitive(cand, tr)
+                if not prim_verdict.abstained and prim_verdict.passed == _item_ok(item, answer):
                     agree += 1
                 else:
                     disagreements.append(tr.trace_id)

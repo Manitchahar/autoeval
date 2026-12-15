@@ -10,8 +10,77 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-_HERMES_TOOL_CALL_RE = re.compile(r"<tool_call>\s*([\s\S]*?)\s*</tool_call>", re.IGNORECASE)
-_HERMES_TOOL_RESP_RE = re.compile(r"<tool_response>\s*([\s\S]*?)\s*</tool_response>", re.IGNORECASE)
+_HERMES_OPEN_RE: dict[str, re.Pattern[str]] = {
+    "tool_call": re.compile(r"<tool_call>", re.IGNORECASE),
+    "tool_response": re.compile(r"<tool_response>", re.IGNORECASE),
+}
+_HERMES_CLOSE_RE: dict[str, re.Pattern[str]] = {
+    "tool_call": re.compile(r"</tool_call>", re.IGNORECASE),
+    "tool_response": re.compile(r"</tool_response>", re.IGNORECASE),
+}
+_JSON_DECODER = json.JSONDecoder()
+
+
+def _extract_hermes_blocks(text: str, tag_name: str) -> list[tuple[int, int, str]]:
+    """Extract (start, end, body) spans for `<tag_name>...</tag_name>`.
+
+    Decodes leading JSON payloads with `raw_decode` so literal closing tags inside
+    JSON string values do not truncate the block.
+    """
+    open_re = _HERMES_OPEN_RE[tag_name]
+    close_re = _HERMES_CLOSE_RE[tag_name]
+    blocks: list[tuple[int, int, str]] = []
+    pos = 0
+    while True:
+        open_m = open_re.search(text, pos)
+        if not open_m:
+            break
+        body_start = open_m.end()
+        ws = body_start
+        while ws < len(text) and text[ws].isspace():
+            ws += 1
+        if ws < len(text) and text[ws] in "{[":
+            try:
+                _, json_end = _JSON_DECODER.raw_decode(text, ws)
+            except json.JSONDecodeError:
+                json_end = -1
+            if json_end != -1:
+                after_ws = json_end
+                while after_ws < len(text) and text[after_ws].isspace():
+                    after_ws += 1
+                close_m = close_re.match(text, after_ws)
+                if close_m:
+                    blocks.append((open_m.start(), close_m.end(), text[ws:json_end]))
+                    pos = close_m.end()
+                    continue
+        close_m = close_re.search(text, body_start)
+        if not close_m:
+            break
+        blocks.append((open_m.start(), close_m.end(), text[body_start:close_m.start()].strip()))
+        pos = close_m.end()
+    return blocks
+
+
+def _strip_spans(text: str, spans: list[tuple[int, int]]) -> str:
+    parts: list[str] = []
+    cursor = 0
+    for start, end in spans:
+        if start > cursor:
+            parts.append(text[cursor:start])
+        cursor = end
+    if cursor < len(text):
+        parts.append(text[cursor:])
+    return "".join(parts).strip()
+
+
+def _unique_call_id(base_id: str, used_ids: set[str]) -> str:
+    candidate = base_id
+    suffix = 2
+    while candidate in used_ids:
+        candidate = f"{base_id}#{suffix}"
+        suffix += 1
+    used_ids.add(candidate)
+    return candidate
 
 from pydantic import ValidationError
 
@@ -73,7 +142,7 @@ def _parse_timestamp(value: Any) -> datetime:
         if num is not None and abs(num) >= 1e8:
             # Heuristic: plain numeric strings are epoch timestamps, not ISO dates.
             try:
-                return datetime.fromtimestamp(num / 1000 if abs(num) > 1e12 else num, tz=UTC)
+                return datetime.fromtimestamp(num / 1000 if abs(num) >= 1e12 else num, tz=UTC)
             except (OverflowError, OSError, ValueError):
                 return utc_now()
         if raw.endswith(("Z", "z")):
@@ -163,7 +232,7 @@ def _parse_tool_definitions(raw_tools: Any) -> list[ToolDefinition]:
             return []
     if isinstance(raw_tools, dict):
         # Single tool object, or a {name: schema} mapping (some exporters).
-        if raw_tools.get("name") or "function" in raw_tools:
+        if isinstance(raw_tools.get("name"), str) or "function" in raw_tools:
             raw_tools = [raw_tools]
         else:
             raw_tools = [
@@ -211,6 +280,8 @@ def _parse_tool_calls(raw_calls: Any, step_idx: int) -> list[ToolCall]:
     if isinstance(raw_calls, dict):
         raw_calls = [raw_calls]
     if isinstance(raw_calls, str):
+        if not raw_calls.strip():
+            return []
         try:
             parsed = json.loads(raw_calls)
             raw_calls = parsed if isinstance(parsed, list) else [parsed]
@@ -224,14 +295,15 @@ def _parse_tool_calls(raw_calls: Any, step_idx: int) -> list[ToolCall]:
     if not isinstance(raw_calls, list):
         return []
     calls: list[ToolCall] = []
-    seen_ids: dict[str, int] = {}
+    used_ids: set[str] = set()
     for idx, tc in enumerate(raw_calls):
         if isinstance(tc, str):
             try:
                 tc = json.loads(tc)
             except json.JSONDecodeError:
                 calls.append(ToolCall(
-                    id=f"call_{step_idx}_{idx + 1}", name="unknown_tool", arguments={},
+                    id=_unique_call_id(f"call_{step_idx}_{idx + 1}", used_ids),
+                    name="unknown_tool", arguments={},
                     raw_arguments=tc,
                     parse_error=f"tool_call is not structured JSON: {tc[:120]}",
                 ))
@@ -253,12 +325,9 @@ def _parse_tool_calls(raw_calls: Any, step_idx: int) -> list[ToolCall]:
             # Never silently drop a call: downstream failure checks must see it.
             name = "unknown_tool"
             parse_err = (parse_err + "; " if parse_err else "") + "tool_call missing name"
-        call_id = _coerce_id(tc.get("call_id") or tc.get("id") or tc.get("tool_call_id")) or f"call_{step_idx}_{idx + 1}"
+        base_id = _coerce_id(tc.get("call_id") or tc.get("id") or tc.get("tool_call_id")) or f"call_{step_idx}_{idx + 1}"
         # Duplicate ids in one parallel-call block would corrupt id-based pairing.
-        n = seen_ids.get(call_id, 0) + 1
-        seen_ids[call_id] = n
-        if n > 1:
-            call_id = f"{call_id}#{n}"
+        call_id = _unique_call_id(base_id, used_ids)
         calls.append(
             ToolCall(
                 id=call_id,
@@ -357,9 +426,12 @@ def _parse_openai_messages(raw_messages: list[Any]) -> list[Message]:
             role = _normalize_role(str(item.get("role") or "user"))
         text, block_calls, tool_results = _split_content_blocks(item.get("content"))
         tool_calls = _parse_tool_calls(item.get("tool_calls"), len(messages))
+        used_ids = {c.id for c in tool_calls}
         for bc in block_calls:  # keep ids unique across both sources
-            if any(c.id == bc.id for c in tool_calls):
-                bc = bc.model_copy(update={"id": f"{bc.id}#b"})
+            if bc.id in used_ids:
+                bc = bc.model_copy(update={"id": _unique_call_id(f"{bc.id}#b", used_ids)})
+            else:
+                used_ids.add(bc.id)
             tool_calls.append(bc)
         if not tool_calls and isinstance(item.get("function_call"), dict):
             fc = item["function_call"]
@@ -445,7 +517,7 @@ def _parse_hf_conversations(raw: dict[str, Any]) -> list[Message]:
 
             if isinstance(parsed_call, dict) and parsed_call.get("name"):
                 args, raw_str, parse_err = _parse_tool_arguments(parsed_call.get("arguments"))
-                cid = str(parsed_call.get("id") or f"call_hf_{call_seq}")
+                cid = _coerce_id(parsed_call.get("id")) or f"call_hf_{call_seq}"
                 name = str(parsed_call["name"])
                 last_call_id, last_call_name = cid, name
                 pending_calls.append((cid, name))
@@ -469,11 +541,12 @@ def _parse_hf_conversations(raw: dict[str, Any]) -> list[Message]:
                 messages.append(Message(step_index=step_idx, role="assistant", content=text_val))
         elif raw_role in ("observation", "tool", "function_response", "function"):
             text_val = _coerce_content(val)
-            explicit_name = item.get("name") or item.get("tool_name")
-            resp_matches = _HERMES_TOOL_RESP_RE.findall(text_val)
-            if resp_matches:
-                for rm in resp_matches:
-                    r_name: str | None = str(explicit_name) if explicit_name else None
+            explicit_name = _coerce_id(item.get("name") or item.get("tool_name"))
+            explicit_call_id = _coerce_id(item.get("tool_call_id"))
+            resp_blocks = _extract_hermes_blocks(text_val, "tool_response")
+            if resp_blocks:
+                for _, _, rm in resp_blocks:
+                    r_name: str | None = explicit_name
                     r_content = rm
                     try:
                         parsed_resp = json.loads(rm)
@@ -491,18 +564,18 @@ def _parse_hf_conversations(raw: dict[str, Any]) -> list[Message]:
                             step_index=len(messages),
                             role="tool",
                             content=r_content,
-                            tool_call_id=item.get("tool_call_id") or matched_id,
+                            tool_call_id=explicit_call_id or matched_id,
                             tool_name=r_name or matched_name or None,
                         )
                     )
             else:
-                matched_id, matched_name = _pop_pending_call(str(explicit_name) if explicit_name else None)
+                matched_id, matched_name = _pop_pending_call(explicit_name)
                 messages.append(
                     Message(
                         step_index=step_idx,
                         role="tool",
                         content=text_val,
-                        tool_call_id=item.get("tool_call_id") or matched_id,
+                        tool_call_id=explicit_call_id or matched_id,
                         tool_name=explicit_name or matched_name,
                     )
                 )
@@ -511,10 +584,11 @@ def _parse_hf_conversations(raw: dict[str, Any]) -> list[Message]:
             text_val = _coerce_content(val)
             tool_calls = _parse_tool_calls(item.get("tool_calls"), step_idx)
             if role == "assistant" and not tool_calls:
-                xml_calls = _HERMES_TOOL_CALL_RE.findall(text_val)
-                if xml_calls:
+                xml_blocks = _extract_hermes_blocks(text_val, "tool_call")
+                if xml_blocks:
                     parsed_ok = 0
-                    for raw_xml in xml_calls:
+                    used_ids: set[str] = set()
+                    for _, _, raw_xml in xml_blocks:
                         call_seq += 1
                         try:
                             parsed_xml = json.loads(raw_xml)
@@ -523,7 +597,8 @@ def _parse_hf_conversations(raw: dict[str, Any]) -> list[Message]:
                         if isinstance(parsed_xml, dict) and parsed_xml.get("name"):
                             parsed_ok += 1
                             args, raw_str, parse_err = _parse_tool_arguments(parsed_xml.get("arguments"))
-                            cid = str(parsed_xml.get("id") or f"call_hermes_{call_seq}")
+                            base_id = _coerce_id(parsed_xml.get("id")) or f"call_hermes_{call_seq}"
+                            cid = _unique_call_id(base_id, used_ids)
                             tool_calls.append(
                                 ToolCall(
                                     id=cid,
@@ -535,8 +610,10 @@ def _parse_hf_conversations(raw: dict[str, Any]) -> list[Message]:
                             )
                     # Only strip when every block parsed; otherwise keep the raw
                     # text so a malformed call is visible instead of vanishing.
-                    if parsed_ok == len(xml_calls):
-                        text_val = _HERMES_TOOL_CALL_RE.sub("", text_val).strip()
+                    if parsed_ok == len(xml_blocks):
+                        text_val = _strip_spans(
+                            text_val, [(start, end) for start, end, _ in xml_blocks]
+                        )
             if tool_calls:
                 last_call_id = tool_calls[-1].id
                 last_call_name = tool_calls[-1].name
@@ -576,7 +653,7 @@ def _parse_hf_query_answers(raw: dict[str, Any]) -> list[Message]:
                 args, raw_str, parse_err = _parse_tool_arguments(ans.get("arguments"))
                 tool_calls.append(
                     ToolCall(
-                        id=str(ans.get("id") or f"call_xlam_{idx + 1}"),
+                        id=_coerce_id(ans.get("id")) or f"call_xlam_{idx + 1}",
                         name=str(ans["name"]),
                         arguments=args,
                         raw_arguments=raw_str,

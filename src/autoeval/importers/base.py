@@ -79,9 +79,8 @@ def extract_tool_events(
     events: list[ToolEvent] = []
     # Track pending assistant tool calls awaiting their corresponding role=="tool" message.
     pending_calls: list[tuple[int, ToolCall]] = []
-    pending_by_id: dict[str, int] = {}
 
-    # Map pending call_id -> resolved event index so we preserve call order cleanly.
+    # Map pending call position -> resolved event so we preserve call order cleanly.
     resolved_pending: dict[int, ToolEvent] = {}
 
     def _commit_pending_in_order() -> None:
@@ -120,26 +119,25 @@ def extract_tool_events(
                     )
                 )
         pending_calls.clear()
-        pending_by_id.clear()
         resolved_pending.clear()
 
     for idx, msg in enumerate(messages):
         step_idx = msg.step_index if msg.step_index or idx == 0 else idx
         if msg.role == "assistant" and msg.tool_calls:
-            if pending_calls:
+            # Flush only if prior calls already started receiving tool outputs;
+            # consecutive assistant tool-call items (e.g. Responses API) share one batch.
+            if pending_calls and resolved_pending:
                 _commit_pending_in_order()
             for tc in msg.tool_calls:
-                pos = len(pending_calls)
                 pending_calls.append((step_idx, tc))
-                if tc.id:
-                    pending_by_id[tc.id] = pos
         elif msg.role == "tool":
             parsed_res, is_err, err_msg = _parse_tool_result_content(msg.content)
             matched_pos: int | None = None
-            if msg.tool_call_id and msg.tool_call_id in pending_by_id:
-                cand = pending_by_id[msg.tool_call_id]
-                if cand not in resolved_pending:
-                    matched_pos = cand
+            if msg.tool_call_id:
+                for pos, (_, tc) in enumerate(pending_calls):
+                    if pos not in resolved_pending and tc.id == msg.tool_call_id:
+                        matched_pos = pos
+                        break
             if matched_pos is None:
                 for pos, (_, tc) in enumerate(pending_calls):
                     if pos not in resolved_pending and (

@@ -316,7 +316,10 @@ def generate(
                             m.clarifying_answers[q] = ans
             store.update_failure_mode(m, latest.scan_id)
 
-    checks_file = generate_checks_from_modes(modes, traces_by_id, policy_path=policy_path_str)
+    checks_file = generate_checks_from_modes(
+        modes, traces_by_id, policy_path=policy_path_str, policy_text=policy_text,
+        inspected_trace_ids=set(latest.inspected_trace_ids),
+    )
     checks_path = save_checks(checks_file, base / "checks.yaml")
 
     reg_set = build_regression_set(
@@ -432,6 +435,10 @@ def run(
         msg = "A regression gate requires at least one regression case."
         emit({"status": "error", "error": msg}) if as_json else console.print(msg)
         raise typer.Exit(code=1)
+    if fail_under is not None and problems:
+        if as_json:
+            emit({"status": "error", "problems": problems})
+        raise typer.Exit(code=1)
     llm_client = build_llm_client(cfg.api, demo=demo or (cfg.harness.provider == "demo" and store.is_demo()))
 
     wb_fn = None
@@ -449,6 +456,7 @@ def run(
         summary = run_evals(
             store, checks_file, reg_set, llm_client,
             prod_sample_size=prod_sample, write_back_fn=wb_fn,
+            regression_gate=fail_under is not None,
         )
     except ValueError as exc:
         emit({"status": "error", "error": str(exc)}) if as_json else console.print(str(exc), markup=False)
@@ -559,16 +567,20 @@ def replay(
         prompt_source = str(prompt)
 
     llm_client = build_llm_client(cfg.api, demo=demo or (cfg.harness.provider == "demo" and store.is_demo()))
-    summary = run_step_replay(
-        store,
-        reg_set,
-        checks_file,
-        llm_client,
-        new_prompt=new_prompt_text,
-        prompt_source=prompt_source,
-        model=model,
-        k_trials=k,
-    )
+    try:
+        summary = run_step_replay(
+            store,
+            reg_set,
+            checks_file,
+            llm_client,
+            new_prompt=new_prompt_text,
+            prompt_source=prompt_source,
+            model=model,
+            k_trials=k,
+        )
+    except ValueError as exc:
+        emit({"status": "error", "error": str(exc)}) if as_json else console.print(str(exc), markup=False)
+        raise typer.Exit(code=1) from exc
 
     if as_json:
         return emit(replay_summary(summary))
@@ -695,7 +707,8 @@ def _demo(base: Path, count: int):
 
     traces = store.list_traces()
     checks_file = generate_checks_from_modes(
-        scan_res.failure_modes, {t.trace_id: t for t in traces}, policy_path=str(paths["policy_path"])
+        scan_res.failure_modes, {t.trace_id: t for t in traces}, policy_path=str(paths["policy_path"]),
+        policy_text=policy_text, inspected_trace_ids=set(scan_res.inspected_trace_ids),
     )
     save_checks(checks_file, base / "checks.yaml")
 

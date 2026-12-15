@@ -34,7 +34,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from autoeval.config import load_config
-from autoeval.llm import LLMClient, build_llm_client
+from autoeval.llm import LLMClient, build_llm_client, judge_backend_id
 from autoeval.models import CanonicalTrace, CheckSpec, CheckVerdict, HumanLabel
 from autoeval.redaction import redact_trace
 from autoeval.store import AutoEvalStore
@@ -115,18 +115,7 @@ def _rubric_hash(rubric: str) -> str:
 
 
 def _judge_spec_hash(check: CheckSpec) -> str:
-    payload = json.dumps(
-        {
-            "name": check.name,
-            "description": check.description,
-            "rubric": check.rubric,
-            "examples": check.examples,
-        },
-        sort_keys=True,
-        ensure_ascii=False,
-        default=str,
-    )
-    return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:12]
+    return check.judge_fingerprint()
 
 
 def _stable_rank(seed: str, trace_id: str) -> str:
@@ -221,6 +210,7 @@ def _empty_metrics() -> dict[str, Any]:
         "tnr_ci": None,
         "raw_agreement": None,
         "n_total": 0,
+        "n_abstained": 0,
         "n_human_fail": 0,
         "n_human_pass": 0,
         "disagreements": [],
@@ -335,15 +325,14 @@ class _CalibrationState:
 
     # ---- judge (cached per rubric version) --------------------------------
 
-    @staticmethod
-    def _cache_key(check: CheckSpec) -> tuple[str, int, str]:
-        return (check.id, check.calibration.rubric_version, _judge_spec_hash(check))
+    def _cache_key(self, check: CheckSpec, client: LLMClient | None = None) -> tuple[str, int, str]:
+        return (check.id, check.calibration.rubric_version, _judge_spec_hash(check) + judge_backend_id(client or self.llm))
 
     def evaluate_cached(
         self, check: CheckSpec, trace: CanonicalTrace, llm_client: LLMClient | None = None
     ) -> CheckVerdict:
         """Drop-in for ``evaluate_llm_judge`` that reuses verdicts for an identical rubric."""
-        key = self._cache_key(check)
+        key = self._cache_key(check, llm_client)
         with self._lock:
             hit = self._judge_cache.get(key, {}).get(trace.trace_id)
         if hit is not None:
@@ -397,6 +386,7 @@ class _CalibrationState:
                 "check_id": check.id,
                 "rubric_version": check.calibration.rubric_version,
                 "judge_spec_hash": _judge_spec_hash(check),
+                "judge_backend": judge_backend_id(self.llm),
                 "labels": [
                     [
                         lb.label_id,
@@ -463,7 +453,7 @@ def _annotator() -> str:
 # ---------------------------------------------------------------------------
 
 
-def _metrics(labels: list[HumanLabel], verdicts: dict[str, bool]) -> dict[str, Any]:
+def _metrics(labels: list[HumanLabel], verdicts: dict[str, bool | None]) -> dict[str, Any]:
     scored = [lb for lb in labels if lb.verdict in ("pass", "fail") and lb.trace_id in verdicts]
     if not scored:
         return _empty_metrics()
@@ -494,7 +484,7 @@ def _enrich_disagreements(
                 "split": split_name,
                 "human_verdict": lb.verdict if lb else d.get("human_verdict"),
                 "human_note": (lb.note if lb else d.get("note")) or "",
-                "judge_verdict": _verdict_word(v.passed) if v else d.get("judge_verdict"),
+                "judge_verdict": _verdict_word(v.decision) if v else d.get("judge_verdict"),
                 "judge_reason": v.reason if v else "",
                 "judge_step_index": v.step_index if v else None,
                 "labeled_at": lb.created_at.isoformat() if lb else None,
@@ -512,7 +502,7 @@ def _build_stats(state: _CalibrationState, check: CheckSpec, prod_sample: int) -
     held_ids = {lb.trace_id for lb in held}
 
     judged = state.judge(check, [lb.trace_id for lb in decided])
-    passed_map = {tid: v.passed for tid, v in judged.items()}
+    passed_map = {tid: v.decision for tid, v in judged.items()}
     labels_by_trace = {lb.trace_id: lb for lb in labels}
     trace_cache: dict[str, CanonicalTrace | None] = {}
 
@@ -543,12 +533,13 @@ def _build_stats(state: _CalibrationState, check: CheckSpec, prod_sample: int) -
     rng = random.Random(f"prod:{check.id}")
     sample_ids = all_ids if len(all_ids) <= prod_sample else rng.sample(all_ids, prod_sample)
     prod_verdicts = state.judge(check, sample_ids) if sample_ids else {}
-    n_eval = len(prod_verdicts)
-    raw_passes = sum(1 for v in prod_verdicts.values() if v.passed)
+    n_abstained = sum(v.abstained for v in prod_verdicts.values())
+    n_eval = len(prod_verdicts) - n_abstained
+    raw_passes = sum(v.decision is True for v in prod_verdicts.values())
     prod_estimate: dict[str, Any] | None = None
-    if n_eval:
-        tpr = held_metrics.get("tpr")
-        tnr = held_metrics.get("tnr")
+    if n_eval and not n_abstained:
+        tpr = None if held_metrics["n_abstained"] else held_metrics.get("tpr")
+        tnr = None if held_metrics["n_abstained"] else held_metrics.get("tnr")
         est = _stats_mod().estimate_pass_rate(
             raw_passes,
             n_eval,
@@ -568,7 +559,7 @@ def _build_stats(state: _CalibrationState, check: CheckSpec, prod_sample: int) -
         split_name = (
             "held_out" if lb.trace_id in held_ids else "tune" if lb.trace_id in tune_ids else "skip"
         )
-        judge_word = _verdict_word(v.passed) if v else None
+        judge_word = _verdict_word(v.decision) if v else None
         history.append(
             {
                 "trace_id": lb.trace_id,
@@ -597,11 +588,13 @@ def _build_stats(state: _CalibrationState, check: CheckSpec, prod_sample: int) -
         "tune": {
             "n_total": len(tune),
             "scored_n": tune_metrics.get("n_total", 0),
+            "n_abstained": tune_metrics["n_abstained"],
             "disagreements_count": len(tune_disagreements),
             "raw_agreement": tune_metrics.get("raw_agreement"),
             "disagreements": tune_disagreements,
         },
         "prod_estimate": prod_estimate,
+        "prod_abstained": n_abstained,
         "labeled_history": history,
         "last_preview": state.last_preview(check.id, check=check, labels=labels),
     }
@@ -821,17 +814,19 @@ def create_calibration_app(root: Path, *, demo: bool = False) -> FastAPI:
                     detail="No calibration preview or Held-Out labels available to verify rubric.",
                 )
             candidate_check = check.model_copy(update={"rubric": edited_rubric})
-            held_verdicts: dict[str, bool] = {}
+            held_verdicts: dict[str, bool | None] = {}
             for lb in held:
                 tr = state.store.get_trace(lb.trace_id)
                 if tr is not None:
                     v = state.evaluate_cached(candidate_check, tr)
-                    held_verdicts[lb.trace_id] = v.passed
+                    held_verdicts[lb.trace_id] = v.decision
             after_held_out = _stats_mod().compute_judge_metrics(held, held_verdicts)
-            if after_held_out["n_total"] <= 0:
+            if after_held_out["n_abstained"]:
+                raise HTTPException(status_code=400, detail="Judge abstained on Held-Out traces.")
+            if after_held_out["n_total"] != len(held):
                 raise HTTPException(
                     status_code=400,
-                    detail="No Held-Out labels available to verify rubric.",
+                    detail="Missing Held-Out traces. Restore the source data before calibration.",
                 )
             labels_mod.record_split_use(
                 state.split_state_path,
@@ -856,7 +851,8 @@ def create_calibration_app(root: Path, *, demo: bool = False) -> FastAPI:
                 before_score = _balanced_accuracy(raw.get("before_held_out") or {})
                 after_score = _balanced_accuracy(after_held_out)
                 raw["improved_on_held_out"] = (
-                    before_score is not None and after_score is not None and after_score > before_score
+                    not raw.get("before_held_out", {}).get("n_abstained")
+                    and before_score is not None and after_score is not None and after_score > before_score
                 )
                 raw["unified_diff"] = diff
                 raw["old_rubric_version"] = check.calibration.rubric_version
@@ -879,6 +875,9 @@ def create_calibration_app(root: Path, *, demo: bool = False) -> FastAPI:
                     "examples_hash": examples_hash,
                     "held_out_trace_ids": held_ids,
                 }
+
+            raw["judge_fingerprint"] = check.judge_fingerprint()
+            raw["judge_backend"] = judge_backend_id(state.llm)
 
         try:
             preview = optimizer.CalibrationPreview.model_validate(raw)

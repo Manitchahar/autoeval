@@ -7,7 +7,7 @@ from statistics import mean, pstdev
 from typing import Any
 from uuid import uuid4
 
-from autoeval.evaluators.runner import evaluate_trace
+from autoeval.evaluators.runner import evaluate_trace, validate_suite
 from autoeval.importers.base import extract_tool_events
 from autoeval.llm import LLMClient
 from autoeval.models import (
@@ -107,11 +107,13 @@ def _candidate_trace(
     # Share one redaction state with the recorded trace so history values keep their
     # placeholders and new values (e.g. PII in a candidate prompt) never reuse one.
     state = RedactionState()
+    # Reconstruct the built-in value mapping before accounting for additional
+    # import-time tokens. Reserving first would renumber every repeated value.
+    redact_trace(trace, state=state)
     for msg in trace.redacted_messages:
-        state.reserve_placeholders(msg.content)
+        state.reserve_placeholders(msg.model_dump_json())
     for event in trace.redacted_tool_events:
         state.reserve_placeholders(event.model_dump_json())
-    redact_trace(trace, state=state)
     warm_count = state.replacements
     redacted = redact_trace(candidate, state=state)
     redacted.pii_redacted_count = state.replacements - warm_count
@@ -142,6 +144,8 @@ def _score(
     if isinstance(result, bool):
         return result, 0.0
     verdicts = list(result)
+    if len(verdicts) != len(checks) or {v.check_id for v in verdicts} != {c.id for c in checks}:
+        raise ValueError("Replay requires one verdict per applicable check.")
     return all(
         verdict.passed and not getattr(verdict, "abstained", False) for verdict in verdicts
     ), sum(v.cost_usd for v in verdicts)
@@ -162,14 +166,17 @@ def run_step_replay(
     """Replay the final recorded decision without executing its proposed tool calls."""
     if k_trials < 1:
         raise ValueError("k_trials must be at least 1")
+    traces = {
+        case.trace_id: trace for case in regression_set.cases
+        if (trace := store.get_trace(case.trace_id)) is not None
+    }
+    validate_suite(checks_file, regression_set, traces, require_cases=True)
     evaluate = evaluate_trace_fn or evaluate_trace
     diffs = []
     skipped = 0
     response_model = model
     for case in regression_set.cases:
-        trace = store.get_trace(case.trace_id)
-        if trace is None:
-            continue
+        trace = traces[case.trace_id]
         if not trace.capabilities.can_replay_step or not trace.tool_definitions:
             skipped += 1
             continue
@@ -186,9 +193,16 @@ def run_step_replay(
         if case_checks and not checks:
             continue
 
-        baseline, cost = _score(evaluate, trace, checks, llm_client)
         original_step = trace.messages[position]
         history = trace.messages[:position]
+        # A selected intermediate decision must not be graded on a later
+        # assistant's answer. Keep recorded tool receipts for the final turn.
+        original = trace
+        if any(m.role in ("user", "assistant") for m in trace.messages[position + 1:]):
+            original = _candidate_trace(trace, history, position, original_step, None)
+            if trace.redacted_messages:
+                original.redacted_messages = trace.redacted_messages[:position + 1]
+        baseline, cost = _score(evaluate, original, checks, llm_client)
         if new_prompt is not None:
             history = _with_system_prompt(history, new_prompt)
         elif not any(msg.role == "system" for msg in history):

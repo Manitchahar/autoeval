@@ -27,6 +27,7 @@ from autoeval.generator.checks import load_checks, save_checks
 from autoeval.llm import LLMResponse
 from autoeval.models import (
     CanonicalTrace,
+    ChecklistItem,
     ChecksFile,
     CheckSpec,
     HumanLabel,
@@ -34,6 +35,7 @@ from autoeval.models import (
     TraceLineage,
 )
 from autoeval.redaction import redact_trace
+from autoeval.validation import validate_checks
 
 
 def _trace(trace_id: str, text: str = "") -> CanonicalTrace:
@@ -196,6 +198,62 @@ def test_split_with_only_judge_examples_produces_empty_held_out() -> None:
     tune, held = split_tune_held_out(labels, tune_only_ids={"ex-1", "ex-2"})
     assert {lb.trace_id for lb in tune} == {"ex-1", "ex-2"}
     assert held == []
+
+
+def test_abstentions_cannot_be_calibrated_or_counted_as_agreement(tmp_path: Path) -> None:
+    check = _judge_check()
+    check.items = [ChecklistItem(id="i", question="Was the policy followed?", critical=True)]
+    labels = [_label(str(i), "pass" if i % 2 else "fail") for i in range(80)]
+    traces = [_trace(lb.trace_id) for lb in labels]
+    app = _setup_workspace(tmp_path, [check], traces, labels=labels)
+
+    def chat(messages, **kwargs):
+        # Perfect holistic guesses but no required checklist evidence.
+        tid = re.search(r"ASSISTANT\((\d+)\)", messages[-1]["content"])[1]
+        return LLMResponse(content=json.dumps({"passed": bool(int(tid) % 2)}), model="stub")
+
+    app.state.calibration.llm = Mock(chat=chat)
+    with TestClient(app) as client:
+        stats = client.get("/api/stats", params={"check_id": check.id, "prod_sample": 80}).json()
+        assert stats["held_out"]["n_total"] == 0
+        assert stats["held_out"]["n_abstained"] == stats["tune"]["n_abstained"] == 40
+        assert stats["prod_estimate"] is None and stats["prod_abstained"] == 80
+        assert all(row["agrees"] is None for row in stats["labeled_history"])
+        preview = client.post("/api/calibrate/preview", json={"check_id": check.id}).json()
+        assert preview["after_held_out"]["raw_agreement"] is None
+        assert preview["after_held_out"]["n_abstained"] == 40
+        for rubric in (check.rubric, "Edited rubric"):
+            response = client.post("/api/calibrate/apply", json={
+                "check_id": check.id, "new_rubric": rubric, "preview": preview,
+            })
+            assert response.status_code in (400, 409)
+            assert "abstain" in response.json()["detail"]
+    assert load_checks(tmp_path / "checks.yaml").checks[0].calibration.held_out_n == 0
+
+
+def test_checklist_edits_invalidate_preview_cache_and_saved_accuracy(tmp_path: Path) -> None:
+    check = _judge_check()
+    check.items = [ChecklistItem(id="i", question="Correct?", weight=1)]
+    labels = [_label(str(i), "pass" if i % 2 else "fail") for i in range(80)]
+    traces = {lb.trace_id: _trace(lb.trace_id) for lb in labels}
+    app = _setup_workspace(tmp_path, [check], list(traces.values()), labels=labels)
+    preview = propose_calibration(
+        check, labels, traces, Mock(), evaluate_fn=lambda **kw: bool(int(kw["trace"].trace_id) % 2)
+    )
+    original = app.state.calibration._cache_key(check)
+    path = tmp_path / "checks.yaml"
+    changed = check.model_copy(deep=True)
+    changed.items[0].weight = -1
+    assert app.state.calibration._cache_key(changed) != original
+    save_checks(ChecksFile(checks=[changed]), path)
+    with pytest.raises(ValueError, match="changed"):
+        apply_calibration(path, check.id, preview)
+    save_checks(ChecksFile(checks=[check]), path)
+    apply_calibration(path, check.id, preview)
+    saved = load_checks(path)
+    assert validate_checks(saved, list(traces.values()))[0]["status"] == "validated"
+    saved.checks[0].items[0].critical = True
+    assert validate_checks(saved, list(traces.values()))[0]["status"] == "rejected"
 
 
 def test_propose_calibration_direct_excludes_examples_without_split_state(tmp_path: Path) -> None:

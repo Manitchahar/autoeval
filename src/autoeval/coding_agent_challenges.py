@@ -13,8 +13,11 @@ from collections.abc import Callable
 from typing import Any
 
 from autoeval.evaluators.primitives import (
+    _INSPECTION_TOOL_RE,
     DEFAULT_EDIT_TOOLS_PATTERN,
     DEFAULT_VERIFY_TOOLS_PATTERN,
+    _safe_float,
+    _safe_int,
     evaluate_primitive,
 )
 from autoeval.models import (
@@ -102,15 +105,6 @@ def _clone(trace: CanonicalTrace, suffix: str) -> CanonicalTrace:
     data["redacted_messages"] = []
     data["redacted_tool_events"] = []
     return CanonicalTrace.model_validate(data)
-
-
-def _num(val: Any) -> float | None:
-    if isinstance(val, bool) or val is None:
-        return None
-    try:
-        return float(val)
-    except (TypeError, ValueError):
-        return None
 
 
 def _sample_tool_for_pattern(pattern: str | None, candidates: tuple[str, ...]) -> str:
@@ -238,38 +232,75 @@ def _cases_edit_without_verify(check: CheckSpec, real: list[CanonicalTrace]) -> 
 
 def _cases_near_duplicate_retry(check: CheckSpec, real: list[CanonicalTrace]) -> list[Case]:
     p = check.params
-    max_retries = int(_num(p.get("max_retries", 2)) or 0)
-    if max_retries > 1000:
+    max_retries, err = _safe_int(p.get("max_retries", 2), 2)
+    thresh, err_t = _safe_float(p.get("similarity_threshold", 0.85), 0.85)
+    window, err_w = _safe_int(p.get("window_size", 10), 10)
+    if err or err_t or err_w or max_retries is None or thresh is None or window is None:
+        return []  # misconfigured: validation rejects it before using these cases
+    if max_retries > 1000 or max_retries < 0 or window < 1:
         return []
     flt = p.get("tool")
     tool = str(flt) if flt and flt != "*" else "run_tests"
+    # Line numbers are pagination for inspection tools, so only vary them where they are noise.
+    vary_line = not _INSPECTION_TOOL_RE.match(tool)
 
     near_calls = [
         {
             "name": tool,
             "args": {
-                "command": "pytest /tmp/run_abc123/test_auth.py --tb=short",
-                "line": 10 + i,
-                "ts": f"2026-01-01T00:00:0{i}Z",
+                "command": f"pytest /tmp/run_{i}abc123/test_auth.py --tb=short",
+                **({"line": 10 + i} if vary_line else {}),
+                "ts": f"2026-01-01T00:00:0{i % 10}Z",
             },
         }
         for i in range(max_retries + 1)
     ]
+    # Token-disjoint arguments: similarity 0, so distinct for any threshold above 0.
     distinct_calls = [
-        {"name": tool, "args": {"file": f"src/module_{i}.py", "target": f"fn_{i}"}}
-        for i in range(max_retries + 2)
+        {"name": tool, "args": {f"key{i}x": f"val{i}y"}} for i in range(max_retries + 2)
     ]
     cases: list[Case] = [
         (True, _synthetic(near_calls[:max_retries]), f"control: {max_retries} near-dup calls (at limit)"),
-        (True, _synthetic(distinct_calls), "control: distinct-arg calls"),
-        (False, _synthetic(near_calls), f"mutation: {max_retries + 1} near-duplicate calls"),
-        (
-            False,
-            _synthetic([{"name": tool, "args": {"command": "pytest test_auth.py"}}] * (max_retries + 1)),
-            f"mutation: {max_retries + 1} identical calls",
-        ),
     ]
+    if thresh > 0 and max_retries >= 1:  # max_retries=0 forbids even one call
+        cases.append((True, _synthetic(distinct_calls), "control: distinct-arg calls"))
+    # A window smaller than the limit can never hold enough matches to fire.
+    if window >= max_retries:
+        cases.extend([
+            (False, _synthetic(near_calls), f"mutation: {max_retries + 1} near-duplicate calls"),
+            (
+                False,
+                _synthetic([{"name": tool, "args": {"command": "pytest test_auth.py"}}] * (max_retries + 1)),
+                f"mutation: {max_retries + 1} identical calls",
+            ),
+        ])
     return cases
+
+
+def _must_follow_violated(names: list[str], pairs: list[tuple[re.Pattern[str], re.Pattern[str]]]) -> bool:
+    """Reference semantics: a call matching a pair's second needs an earlier call matching its first."""
+    return any(
+        second.search(name) and not any(first.search(prev) for prev in names[:i])
+        for i, name in enumerate(names)
+        for first, second in pairs
+    )
+
+
+def _satisfying_order(
+    tools: list[str], pairs: list[tuple[re.Pattern[str], re.Pattern[str]]]
+) -> list[str]:
+    """Greedily order tools so each runs only after its prerequisites (dependency order)."""
+    seq: list[str] = []
+    remaining = list(dict.fromkeys(tools))
+    progress = True
+    while remaining and progress:
+        progress = False
+        for tool in list(remaining):
+            if not _must_follow_violated([*seq, tool], pairs):
+                seq.append(tool)
+                remaining.remove(tool)
+                progress = True
+    return seq
 
 
 def _cases_tool_sequence(check: CheckSpec, real: list[CanonicalTrace]) -> list[Case]:
@@ -279,25 +310,35 @@ def _cases_tool_sequence(check: CheckSpec, real: list[CanonicalTrace]) -> list[C
     cases: list[Case] = []
 
     if isinstance(must_follow, list) and must_follow:
-        first_pat, second_pat = str(must_follow[0][0]), str(must_follow[0][1])
-        first_tool = _sample_tool_for_pattern(
-            first_pat, ("read_file", "view_file", "get_order", "grep", "search")
-        )
-        second_tool = _sample_tool_for_pattern(
-            second_pat, ("edit_file", "write_file", "issue_refund", "run_tests")
-        )
-        cases.extend(
-            [
-                (True, _synthetic([{"name": first_tool}, {"name": second_tool}]), "control: ordered sequence"),
-                (True, _synthetic([{"name": first_tool}]), "control: prerequisite only"),
-                (False, _synthetic([{"name": second_tool}]), "mutation: missing prerequisite"),
-                (
-                    False,
-                    _synthetic([{"name": second_tool}, {"name": first_tool}]),
-                    "mutation: reversed order",
-                ),
+        if not all(isinstance(pair, (list, tuple)) and len(pair) == 2 for pair in must_follow):
+            return []  # misconfigured: the evaluator reports it
+        try:
+            pairs = [
+                (re.compile(str(a), re.IGNORECASE), re.compile(str(b), re.IGNORECASE))
+                for a, b in must_follow
             ]
-        )
+        except re.error:
+            return []
+        firsts = [
+            _sample_tool_for_pattern(str(a), ("read_file", "view_file", "get_order", "grep", "search"))
+            for a, _ in must_follow
+        ]
+        seconds = [
+            _sample_tool_for_pattern(str(b), ("edit_file", "write_file", "issue_refund", "run_tests"))
+            for _, b in must_follow
+        ]
+        first_tool, second_tool = firsts[0], seconds[0]
+        candidates: list[tuple[bool, list[str], str]] = [
+            (True, [first_tool, second_tool], "control: ordered sequence"),
+            (True, _satisfying_order(firsts + seconds, pairs), "control: prerequisites in dependency order"),
+            (True, [first_tool], "control: prerequisite only"),
+            (False, [second_tool], "mutation: missing prerequisite"),
+            (False, [second_tool, first_tool], "mutation: reversed order"),
+        ]
+        for expect_pass, names, label in candidates:
+            # Label from the reference semantics, never from the check under test.
+            if _must_follow_violated(names, pairs) is not expect_pass:
+                cases.append((expect_pass, _synthetic([{"name": n} for n in names]), label))
     elif isinstance(seq_regex, str) and seq_regex.strip():
         parts = (
             [seg.strip() for seg in seq_regex.split("->")]

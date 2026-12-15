@@ -9,7 +9,7 @@ from uuid import uuid4
 from autoeval.calibration.stats import estimate_pass_rate
 from autoeval.evaluators.judge import evaluate_llm_judge
 from autoeval.evaluators.primitives import evaluate_primitive
-from autoeval.llm import LLMClient
+from autoeval.llm import LLMClient, judge_backend_id
 from autoeval.models import (
     CanonicalTrace,
     ChecksFile,
@@ -42,18 +42,21 @@ def _counts_as_pass(verdict: CheckVerdict) -> bool:
     return bool(verdict.passed) and not verdict.abstained
 
 
-def _calibration_counts(check: CheckSpec) -> tuple[int, int]:
+def _can_correct(check: CheckSpec, backend: str | None) -> bool:
     cal = check.calibration
-    if cal.held_out_n_fail == 0 and cal.held_out_n_pass == 0 and cal.held_out_n > 0:
-        cal_fail = cal.held_out_n // 2
-        cal_pass = cal.held_out_n - cal_fail
-        return cal_fail, cal_pass
-    return cal.held_out_n_fail, cal.held_out_n_pass
+    return (
+        check.type == "llm_judge" and check.calibration_is_current(backend)
+        and cal.held_out_tpr is not None and 0 <= cal.held_out_tpr <= 1
+        and cal.held_out_tnr is not None and 0 <= cal.held_out_tnr <= 1
+        and min(cal.held_out_n_fail, cal.held_out_n_pass) > 0
+        and cal.held_out_n == cal.held_out_n_fail + cal.held_out_n_pass
+    )
 
 
 def compute_per_check_calibrated_rates(
     all_verdicts: list[CheckVerdict],
     checks: list[CheckSpec],
+    backend: str | None = None,
 ) -> dict[str, PassRateEstimate]:
     """Compute per-check pass rate estimates, applying Rogan-Gladen for calibrated judges."""
     rates: dict[str, PassRateEstimate] = {}
@@ -62,19 +65,16 @@ def compute_per_check_calibrated_rates(
         n = len(verdicts)
         raw_passes = sum(1 for v in verdicts if _counts_as_pass(v))
         cal = check.calibration
-        if (
-            check.type == "llm_judge"
-            and cal.held_out_tpr is not None
-            and cal.held_out_tnr is not None
-        ):
-            cal_fail, cal_pass = _calibration_counts(check)
+        if any(v.abstained for v in verdicts):
+            rates[check.id] = _uncorrected_abstentions(raw_passes, n)
+        elif _can_correct(check, backend):
             rates[check.id] = estimate_pass_rate(
                 raw_passes,
                 n,
                 tpr=cal.held_out_tpr,
                 tnr=cal.held_out_tnr,
-                cal_n_fail=cal_fail,
-                cal_n_pass=cal_pass,
+                cal_n_fail=cal.held_out_n_fail,
+                cal_n_pass=cal.held_out_n_pass,
             )
         else:
             est = estimate_pass_rate(raw_passes, n)
@@ -84,11 +84,18 @@ def compute_per_check_calibrated_rates(
     return rates
 
 
+def _uncorrected_abstentions(passes: int, n: int) -> PassRateEstimate:
+    est = estimate_pass_rate(passes, n)
+    est.warning = "Abstentions present. Showing confirmed passes over all traces without bias correction."
+    return est
+
+
 def _compute_prod_pass_rate(
     raw_pass_count: int,
     n_evaluated: int,
     checks: list[CheckSpec],
     all_verdicts: list[CheckVerdict] | None = None,
+    backend: str | None = None,
 ) -> PassRateEstimate:
     if n_evaluated == 0:
         return PassRateEstimate(
@@ -101,24 +108,21 @@ def _compute_prod_pass_rate(
             warning="No production traces evaluated.",
         )
 
+    if any(v.abstained for v in all_verdicts or []):
+        return _uncorrected_abstentions(raw_pass_count, n_evaluated)
     judge_checks = [c for c in checks if c.type == "llm_judge"]
-    calibrated_judges = [
-        c
-        for c in judge_checks
-        if c.calibration.held_out_tpr is not None and c.calibration.held_out_tnr is not None
-    ]
+    calibrated_judges = [c for c in judge_checks if _can_correct(c, backend)]
 
     # Rogan-Gladen correction applies directly to a single calibrated LLM judge.
     if len(checks) == 1 and len(calibrated_judges) == 1:
         cal = calibrated_judges[0].calibration
-        cal_fail, cal_pass = _calibration_counts(calibrated_judges[0])
         return estimate_pass_rate(
             raw_pass_count,
             n_evaluated,
             tpr=cal.held_out_tpr,
             tnr=cal.held_out_tnr,
-            cal_n_fail=cal_fail,
-            cal_n_pass=cal_pass,
+            cal_n_fail=cal.held_out_n_fail,
+            cal_n_pass=cal.held_out_n_pass,
         )
 
     # For pure deterministic suites or multi-check composites, report honest Wilson 95% CI.
@@ -128,7 +132,7 @@ def _compute_prod_pass_rate(
     elif calibrated_judges:
         cal_parts: list[str] = []
         if all_verdicts is not None:
-            per_check = compute_per_check_calibrated_rates(all_verdicts, checks)
+            per_check = compute_per_check_calibrated_rates(all_verdicts, checks, backend)
             cal_parts = [
                 f"{cid}={r.corrected_pass_rate * 100:.1f}% [{r.ci_low * 100:.1f}%, {r.ci_high * 100:.1f}%]"
                 for cid, r in per_check.items()
@@ -187,12 +191,26 @@ def run_evals(
     prod_sample_size: int = 50,
     seed: int = 42,
     write_back_fn: Any | None = None,
+    regression_gate: bool = False,
 ) -> EvalRunSummary:
     """Evaluate checks on strictly separated Pool 1 (Prod Sample) and Pool 2 (Regression Set)."""
     all_traces = store.list_traces()
     traces_by_id: dict[str, CanonicalTrace] = {t.trace_id: t for t in all_traces}
     checks = checks_file.checks
-    validate_suite(checks_file, regression_set, traces_by_id)
+    validate_suite(checks_file, regression_set, traces_by_id, require_cases=regression_gate)
+    if regression_gate and regression_set is not None:
+        from autoeval.validation import validate_checks
+
+        used = {
+            cid for case in regression_set.cases
+            for cid in (case.applicable_check_ids or [c.id for c in checks])
+        }
+        judges = [c for c in checks if c.type == "llm_judge" and c.id in used]
+        if judges:
+            evidence = validate_checks(ChecksFile(checks=judges), all_traces, llm_client)
+            for result in evidence:
+                if result["status"] != "validated":
+                    raise ValueError(f"Unverified judge {result['check_id']}. {result['reason']}")
     if not (regression_set and regression_set.cases) and (not all_traces or prod_sample_size <= 0):
         raise ValueError("No traces to evaluate. Import traces or select a nonempty sample.")
 
@@ -224,7 +242,9 @@ def run_evals(
             for v in new_verdicts:
                 cached[v.check_id] = v
             all_verdicts.extend(new_verdicts)
-        return [cached[c.id] for c in selected if c.id in cached]
+        if any(c.id not in cached for c in selected):
+            raise ValueError(f"Incomplete check results for trace {trace.trace_id}.")
+        return [cached[c.id] for c in selected]
 
     for tr in prod_sample:
         tr_verdicts = _verdicts_for(tr)
@@ -233,7 +253,8 @@ def run_evals(
             prod_passed_count += 1
 
     prod_pass_rate = _compute_prod_pass_rate(
-        prod_passed_count, len(prod_sample), checks, all_verdicts=prod_verdicts
+        prod_passed_count, len(prod_sample), checks, all_verdicts=prod_verdicts,
+        backend=judge_backend_id(llm_client),
     )
 
     # Pool 2: Regression Set (strictly separate from Pool 1!)
@@ -245,6 +266,8 @@ def run_evals(
             reg_n += 1
             applicable = case.applicable_check_ids or None
             tr_verdicts = _verdicts_for(tr, applicable)
+            if regression_gate and any(v.abstained for v in tr_verdicts):
+                raise ValueError(f"Inconclusive regression case {case.case_id}. Check missing evidence.")
             if all(_counts_as_pass(v) for v in tr_verdicts):
                 reg_passed += 1
 
@@ -264,8 +287,10 @@ def run_evals(
 
     written_back = 0
     if write_back_fn is not None:
-        wb_res = write_back_fn(all_verdicts, traces_by_id)
-        written_back = int(wb_res) if isinstance(wb_res, int) else len(all_verdicts)
+        decided = [v for v in all_verdicts if not v.abstained]
+        if decided:
+            wb_res = write_back_fn(decided, traces_by_id)
+            written_back = int(wb_res) if isinstance(wb_res, int) else len(decided)
 
     summary = EvalRunSummary(
         run_id=f"run_{uuid4().hex[:10]}",
