@@ -190,7 +190,22 @@ def exercise(root, name, conversations):
     baseline = ev.run()
     repaired = ev.evaluate(lambda request: clean[request["trace_id"]])
     report = baseline.compare(repaired)
-    report.assert_no_regressions()
+    if name == "billing":
+        # An omitted debit amount is a definite schema error. The *separate*
+        # numeric bound is unknowable until that same record is repaired.
+        omitted = {key for key, rule in expected if rule == "tool_args_schema_violation_debit"}
+        unknown = {(key, "chk_arg_exceeds_prior_total") for key in omitted}
+        assert {(o.trace_id, o.check_id) for o in baseline.observations if o.passed is None} == unknown
+        assert {(c.trace_id, c.check_id) for c in report.changes if c.status == "inconclusive"} == unknown
+        assert {c.trace_id for c in report.changes if c.status == "fixed"
+                and c.check_id == "chk_tool_args_schema_violation_debit"} == omitted
+        assert report.summary()["status"] == "inconclusive" and not report.unverified_checks
+        assert all(o.passed is True for o in repaired.observations)
+        assert report.summary()["fixed"] == len(expected)
+    else:
+        report.assert_no_regressions()
+    remaining = {(c.trace_id, c.check_id) for c in report.changes if c.status == "still_failing"}
+    assert remaining <= {(key, f"chk_{rule}") for key, rule in original_hits}, remaining
     ref_fixes = sum(c.status == "fixed" and c.check_id == "reference_match" for c in report.changes)
     if name == "SQuAD":
         expected_refs = {key for i, key in enumerate(records) if i % 10 in (0, 2)}
@@ -218,6 +233,9 @@ def exercise(root, name, conversations):
         "extra_signals": len(hits - original_hits - expected),
         "regression_cases": report.cases,
         "fixed_pairs": report.summary()["fixed"],
+        "baseline_unknown_pairs": sum(o.passed is None for o in baseline.observations),
+        "repair_comparison": report.summary()["status"],
+        "source_failures_remaining": len(remaining),
         "reference_mismatches_fixed": ref_fixes,
         "substitutions_detected": sum(
             c.status == "fixed"

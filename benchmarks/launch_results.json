@@ -1,0 +1,284 @@
+{
+  "launch": {
+    "count": 300,
+    "totals": {
+      "cases": 3600,
+      "baseline_defects": 720,
+      "new_regressions": 276,
+      "clean_passes": 3600,
+      "comparisons_per_run": 3900
+    },
+    "datasets": [
+      {
+        "dataset": "invoice_reconciliation",
+        "cases": 300,
+        "checks": [
+          "reference_match"
+        ],
+        "comparisons_per_run": 300,
+        "baseline_defects": 60,
+        "new_regressions": 23,
+        "clean_passes": 300
+      },
+      {
+        "dataset": "meeting_scheduler",
+        "cases": 300,
+        "checks": [
+          "reference_match"
+        ],
+        "comparisons_per_run": 300,
+        "baseline_defects": 60,
+        "new_regressions": 23,
+        "clean_passes": 300
+      },
+      {
+        "dataset": "support_ticket_triage",
+        "cases": 300,
+        "checks": [
+          "reference_match"
+        ],
+        "comparisons_per_run": 300,
+        "baseline_defects": 60,
+        "new_regressions": 23,
+        "clean_passes": 300
+      },
+      {
+        "dataset": "recipe_scaling",
+        "cases": 300,
+        "checks": [
+          "reference_match"
+        ],
+        "comparisons_per_run": 300,
+        "baseline_defects": 60,
+        "new_regressions": 23,
+        "clean_passes": 300
+      },
+      {
+        "dataset": "inventory_lookup",
+        "cases": 300,
+        "checks": [
+          "reference_match"
+        ],
+        "comparisons_per_run": 300,
+        "baseline_defects": 60,
+        "new_regressions": 23,
+        "clean_passes": 300
+      },
+      {
+        "dataset": "python_output_trace",
+        "cases": 300,
+        "checks": [
+          "reference_match"
+        ],
+        "comparisons_per_run": 300,
+        "baseline_defects": 60,
+        "new_regressions": 23,
+        "clean_passes": 300
+      },
+      {
+        "dataset": "coding_patch_claims",
+        "cases": 300,
+        "checks": [
+          "chk_tool_execution_error",
+          "chk_claim_vs_outcome"
+        ],
+        "comparisons_per_run": 600,
+        "baseline_defects": 60,
+        "new_regressions": 23,
+        "clean_passes": 300
+      },
+      {
+        "dataset": "refactor_verify_gate",
+        "cases": 300,
+        "checks": [
+          "chk_edit_without_verify"
+        ],
+        "comparisons_per_run": 300,
+        "baseline_defects": 60,
+        "new_regressions": 23,
+        "clean_passes": 300
+      },
+      {
+        "dataset": "travel_booking_schema",
+        "cases": 300,
+        "checks": [
+          "chk_tool_args_schema_violation_book_flight"
+        ],
+        "comparisons_per_run": 300,
+        "baseline_defects": 60,
+        "new_regressions": 23,
+        "clean_passes": 300
+      },
+      {
+        "dataset": "billing_overcharge_guard",
+        "cases": 300,
+        "checks": [
+          "chk_arg_exceeds_prior_total"
+        ],
+        "comparisons_per_run": 300,
+        "baseline_defects": 60,
+        "new_regressions": 23,
+        "clean_passes": 300
+      },
+      {
+        "dataset": "ci_runner_retry_guard",
+        "cases": 300,
+        "checks": [
+          "chk_near_duplicate_retry"
+        ],
+        "comparisons_per_run": 300,
+        "baseline_defects": 60,
+        "new_regressions": 23,
+        "clean_passes": 300
+      },
+      {
+        "dataset": "warehouse_dispatch_ops",
+        "cases": 300,
+        "checks": [
+          "chk_tool_execution_error"
+        ],
+        "comparisons_per_run": 300,
+        "baseline_defects": 60,
+        "new_regressions": 23,
+        "clean_passes": 300
+      }
+    ]
+  },
+  "field": {
+    "count": 164,
+    "datasets": [
+      {
+        "dataset": "SQuAD",
+        "sampled": 164,
+        "eligible": 164,
+        "preexisting_signals": 0,
+        "injected": 34,
+        "found": 34,
+        "extra_signals": 0,
+        "regression_cases": 162,
+        "fixed_pairs": 68,
+        "baseline_unknown_pairs": 0,
+        "repair_comparison": "passed",
+        "source_failures_remaining": 0,
+        "reference_mismatches_fixed": 34,
+        "substitutions_detected": 17,
+        "new_regression_caught": true,
+        "checks": {
+          "chk_empty_final_response": "validated",
+          "chk_latency_outlier": "validated",
+          "reference_match": "validated"
+        }
+      },
+      {
+        "dataset": "HumanEval",
+        "sampled": 164,
+        "eligible": 164,
+        "preexisting_signals": 0,
+        "injected": 34,
+        "found": 34,
+        "extra_signals": 0,
+        "regression_cases": 164,
+        "fixed_pairs": 34,
+        "baseline_unknown_pairs": 0,
+        "repair_comparison": "passed",
+        "source_failures_remaining": 0,
+        "reference_mismatches_fixed": 0,
+        "substitutions_detected": 0,
+        "new_regression_caught": true,
+        "checks": {
+          "chk_empty_final_response": "validated",
+          "chk_latency_outlier": "validated"
+        }
+      },
+      {
+        "dataset": "Taskmaster",
+        "sampled": 164,
+        "eligible": 164,
+        "preexisting_signals": 0,
+        "injected": 34,
+        "found": 34,
+        "extra_signals": 0,
+        "regression_cases": 164,
+        "fixed_pairs": 34,
+        "baseline_unknown_pairs": 0,
+        "repair_comparison": "passed",
+        "source_failures_remaining": 0,
+        "reference_mismatches_fixed": 0,
+        "substitutions_detected": 0,
+        "new_regression_caught": true,
+        "checks": {
+          "chk_empty_final_response": "validated",
+          "chk_latency_outlier": "validated"
+        }
+      },
+      {
+        "dataset": "Hermes",
+        "sampled": 164,
+        "eligible": 140,
+        "preexisting_signals": 3,
+        "injected": 28,
+        "found": 28,
+        "extra_signals": 0,
+        "regression_cases": 140,
+        "fixed_pairs": 28,
+        "baseline_unknown_pairs": 0,
+        "repair_comparison": "remaining_failures",
+        "source_failures_remaining": 3,
+        "reference_mismatches_fixed": 0,
+        "substitutions_detected": 0,
+        "new_regression_caught": true,
+        "checks": {
+          "chk_empty_final_response": "validated",
+          "chk_latency_outlier": "validated",
+          "chk_near_duplicate_retry": "validated",
+          "chk_tool_execution_error": "validated"
+        }
+      },
+      {
+        "dataset": "calendar",
+        "sampled": 164,
+        "eligible": 164,
+        "preexisting_signals": 0,
+        "injected": 51,
+        "found": 51,
+        "extra_signals": 0,
+        "regression_cases": 164,
+        "fixed_pairs": 51,
+        "baseline_unknown_pairs": 0,
+        "repair_comparison": "passed",
+        "source_failures_remaining": 0,
+        "reference_mismatches_fixed": 0,
+        "substitutions_detected": 0,
+        "new_regression_caught": true,
+        "checks": {
+          "chk_empty_final_response": "validated",
+          "chk_tool_execution_error": "validated",
+          "chk_latency_outlier": "validated"
+        }
+      },
+      {
+        "dataset": "billing",
+        "sampled": 164,
+        "eligible": 164,
+        "preexisting_signals": 0,
+        "injected": 68,
+        "found": 68,
+        "extra_signals": 0,
+        "regression_cases": 164,
+        "fixed_pairs": 68,
+        "baseline_unknown_pairs": 17,
+        "repair_comparison": "inconclusive",
+        "source_failures_remaining": 0,
+        "reference_mismatches_fixed": 0,
+        "substitutions_detected": 0,
+        "new_regression_caught": true,
+        "checks": {
+          "chk_arg_exceeds_prior_total": "validated",
+          "chk_empty_final_response": "validated",
+          "chk_latency_outlier": "validated",
+          "chk_tool_args_schema_violation_debit": "validated"
+        }
+      }
+    ]
+  }
+}
