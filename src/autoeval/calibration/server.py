@@ -539,7 +539,7 @@ def _build_stats(state: _CalibrationState, check: CheckSpec, prod_sample: int) -
     )
 
     # ---- bias-corrected production estimate --------------------------------
-    all_ids = [t.trace_id for t in state.store.list_traces()]
+    all_ids = state.store.list_trace_ids()
     rng = random.Random(f"prod:{check.id}")
     sample_ids = all_ids if len(all_ids) <= prod_sample else rng.sample(all_ids, prod_sample)
     prod_verdicts = state.judge(check, sample_ids) if sample_ids else {}
