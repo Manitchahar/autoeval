@@ -155,6 +155,13 @@ class AutoEval:
         return self
 
     def _suite(self) -> tuple[ChecksFile, RegressionSet, dict[str, CanonicalTrace]]:
+        checks, reg, traces, _ = self._load_suite()
+        return checks, reg, traces
+
+    def _load_suite(
+        self,
+    ) -> tuple[ChecksFile, RegressionSet, dict[str, CanonicalTrace], list[CanonicalTrace]]:
+        """The suite, its own traces by ID, and every stored trace from the same read."""
         if (self.root / suite_lock.LOCK_NAME).exists():
             problems = suite_lock.verify_lock(self.root)
             if problems:
@@ -162,15 +169,16 @@ class AutoEval:
         checks = load_checks(self.root / "checks.yaml")
         reg = load_regression_set(self.root / "regression_set.json")
         ids = {c.trace_id for c in reg.cases}
-        traces = {t.trace_id: t for t in self.store.list_traces() if t.trace_id in ids}
+        stored = self.store.list_traces()
+        traces = {t.trace_id: t for t in stored if t.trace_id in ids}
         validate_suite(checks, reg, traces, require_cases=True)
-        return checks, reg, traces
+        return checks, reg, traces, stored
 
     def validate(self) -> list[dict]:
         from autoeval.validation import validate_checks
 
-        checks, _, _ = self._suite()
-        return validate_checks(checks, self.store.list_traces(), self._client)
+        checks, _, _, stored = self._load_suite()
+        return validate_checks(checks, stored, self._client)
 
     def inputs(self, offset: int = 0, limit: int = 10) -> list[dict]:
         """Redacted requests, suitable for a local candidate runner."""
@@ -206,7 +214,7 @@ class AutoEval:
             raise ValueError("Use 1 to 20 trials.")
         if save is not None and measurement_path(self.root, save).exists():
             raise FileExistsError(f"Run {save!r} already exists. Choose a new name.")
-        checks, reg, traces = self._suite()
+        checks, reg, traces, stored = self._load_suite()
         if isinstance(agent, dict) and set(agent) != set(traces):
             raise ValueError(
                 f"Candidate trace IDs differ: {len(traces.keys() - agent.keys())} missing, "
@@ -233,7 +241,7 @@ class AutoEval:
         digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
         from autoeval.validation import validate_checks
 
-        evidence = validate_checks(checks, self.store.list_traces())
+        evidence = validate_checks(checks, stored)
         unverified = [r["check_id"] for r in evidence if r["status"] != "validated"]
         rows = []
         details = {}

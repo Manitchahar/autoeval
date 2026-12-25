@@ -198,8 +198,21 @@ class AutoEvalStore:
         lim = f"LIMIT {int(limit)}" if limit is not None else ""
         sql = f"SELECT payload_json FROM traces {where} ORDER BY julianday(created_at) DESC {lim}"
         with self._connect() as conn:
-            rows = conn.execute(sql, params).fetchall()
-        return [CanonicalTrace.model_validate_json(r["payload_json"]) for r in rows]
+            # Parse row by row, so the raw JSON of the whole store is never held at once.
+            return [
+                CanonicalTrace.model_validate_json(row["payload_json"])
+                for row in conn.execute(sql, params)
+            ]
+
+    def list_trace_ids(self) -> list[str]:
+        """IDs in ``list_traces`` order, without parsing any payload."""
+        with self._connect() as conn:
+            return [
+                row["trace_id"]
+                for row in conn.execute(
+                    "SELECT trace_id FROM traces ORDER BY julianday(created_at) DESC"
+                )
+            ]
 
     def is_demo(self) -> bool:
         with self._connect() as conn:
