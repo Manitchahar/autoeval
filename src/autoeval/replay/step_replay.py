@@ -90,9 +90,20 @@ def _with_system_prompt(history: list[Message], prompt: str) -> list[Message]:
     return history
 
 
+def _recorded_redaction(trace: CanonicalTrace) -> RedactionState:
+    """Redaction state after reading the recorded trace. Copy it for each candidate."""
+    state = RedactionState()
+    for msg in trace.redacted_messages:
+        state.reserve_placeholders(msg.content)
+    for event in trace.redacted_tool_events:
+        state.reserve_placeholders(event.model_dump_json())
+    redact_trace(trace, state=state)
+    return state
+
+
 def _candidate_trace(
     trace: CanonicalTrace, prefix: list[Message], position: int, assistant: Message,
-    new_prompt: str | None,
+    new_prompt: str | None, recorded: RedactionState | None = None,
 ) -> CanonicalTrace:
     original_prefix = trace.messages[:position]
     history_indices = {msg.step_index or index for index, msg in enumerate(original_prefix)}
@@ -106,12 +117,7 @@ def _candidate_trace(
     })
     # Share one redaction state with the recorded trace so history values keep their
     # placeholders and new values (e.g. PII in a candidate prompt) never reuse one.
-    state = RedactionState()
-    for msg in trace.redacted_messages:
-        state.reserve_placeholders(msg.content)
-    for event in trace.redacted_tool_events:
-        state.reserve_placeholders(event.model_dump_json())
-    redact_trace(trace, state=state)
+    state = (recorded or _recorded_redaction(trace)).copy()
     warm_count = state.replacements
     redacted = redact_trace(candidate, state=state)
     redacted.pii_redacted_count = state.replacements - warm_count
@@ -197,6 +203,7 @@ def run_step_replay(
         trial_passes = []
         latencies = []
         sample_output = ""
+        recorded = _recorded_redaction(trace)  # the same for every trial of this case
         for trial in range(k_trials):
             response = llm_client.chat(
                 _chat_messages(history), model=model, tools=tool_defs,
@@ -209,7 +216,9 @@ def run_step_replay(
                 content=response.content,
                 tool_calls=[ToolCall.model_validate(call) for call in response.tool_calls],
             )
-            candidate = _candidate_trace(trace, history, position, assistant, new_prompt)
+            candidate = _candidate_trace(
+                trace, history, position, assistant, new_prompt, recorded
+            )
             passed, judge_cost = _score(evaluate, candidate, checks, llm_client)
             trial_passes.append(passed)
             latencies.append(response.latency_ms)
