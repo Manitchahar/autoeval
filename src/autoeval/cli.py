@@ -17,7 +17,6 @@ from rich.table import Table
 
 from autoeval import suite_lock
 from autoeval.agent_cli import emit, register
-from autoeval.calibration.server import run_calibration_server
 from autoeval.compact import replay_summary, run_summary, scan_summary
 from autoeval.config import AutoEvalConfig, load_config, save_config
 from autoeval.demo import generate_demo_workspace
@@ -37,7 +36,6 @@ from autoeval.importers.langfuse import (
     write_scores_to_langfuse,
 )
 from autoeval.llm import DemoLLMClient, build_llm_client
-from autoeval.mcp_server import run_mcp_server
 from autoeval.redaction import RegexRedactor
 from autoeval.replay.step_replay import run_step_replay
 from autoeval.scanner.discovery import run_scan
@@ -365,6 +363,8 @@ def calibrate(
     if not no_open:
         with contextlib.suppress(webbrowser.Error):
             webbrowser.open(url)
+    from autoeval.calibration.server import run_calibration_server
+
     run_calibration_server(base, host=host, port=port, demo=demo)
 
 
@@ -639,6 +639,8 @@ def init_guide(
 @app.command()
 def mcp() -> None:
     """Start the local stdio MCP server (`scan_traces`, `run_evals`, `replay_step`, `list_failures`)."""
+    from autoeval.mcp_server import run_mcp_server
+
     run_mcp_server()
 
 
