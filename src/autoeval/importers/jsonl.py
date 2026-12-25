@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import re
+from collections import deque
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -775,11 +776,18 @@ def import_jsonl(
             else:
                 invalid.append(f"line {line_num}: not a JSON object ({type(item).__name__})")
 
+    # Release the file text, then each raw record once it is converted. Otherwise all of them
+    # stay in memory next to the finished traces.
+    del text, stripped, loaded_whole
+    pending = deque(records)
+    records.clear()
+
     seen_ids: set[str] = set()
     unique_traces: list[CanonicalTrace] = []
     in_file_dups = 0
 
-    for line_num, raw in records:
+    while pending:
+        line_num, raw = pending.popleft()
         try:
             trace = parse_trace_record(raw, line_num, source_label=source_label, redactor=redactor)
             if not trace.messages and not trace.tool_events:
