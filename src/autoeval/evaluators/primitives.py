@@ -10,9 +10,12 @@ import operator
 import re
 import time
 from collections import Counter
+from collections.abc import Callable
 from typing import Any
 
 import jsonschema
+from jsonschema.exceptions import best_match
+from jsonschema.validators import validator_for
 
 from autoeval.models import CanonicalTrace, CheckSpec, CheckVerdict
 
@@ -571,6 +574,24 @@ def _eval_regex(check: CheckSpec, trace: CanonicalTrace, t0: float) -> CheckVerd
     return _verdict(check, trace, passed=passed, reason=reason, step_index=step_idx, t0=t0)
 
 
+def compile_schema(schema: Any) -> Callable[[Any], None]:
+    """``jsonschema.validate`` for many instances of one schema.
+
+    ``jsonschema.validate`` checks the schema against its metaschema on every call. This
+    does it once, then raises the same ``best_match`` error for each invalid instance.
+    """
+    cls = validator_for(schema)
+    cls.check_schema(schema)
+    validator = cls(schema)
+
+    def check(instance: Any) -> None:
+        error = best_match(validator.iter_errors(instance))
+        if error is not None:
+            raise error
+
+    return check
+
+
 def _eval_json_schema(check: CheckSpec, trace: CanonicalTrace, t0: float) -> CheckVerdict:
     params = check.params
     schema = params["schema"] if "schema" in params and params["schema"] is not None else {}
@@ -590,9 +611,12 @@ def _eval_json_schema(check: CheckSpec, trace: CanonicalTrace, t0: float) -> Che
             if params.get("required", False):
                 return _verdict(check, trace, passed=False, reason=f"Tool '{tool}' was not called.", t0=t0)
             return _verdict(check, trace, passed=True, reason=f"Tool '{tool}' was not called.", t0=t0)
+        check_args: Callable[[Any], None] | None = None
         for rec in records:
             try:
-                jsonschema.validate(instance=rec["arguments"], schema=schema)
+                if check_args is None:
+                    check_args = compile_schema(schema)
+                check_args(rec["arguments"])
             except (jsonschema.ValidationError, jsonschema.SchemaError, TypeError) as exc:
                 msg = getattr(exc, "message", str(exc))
                 return _verdict(

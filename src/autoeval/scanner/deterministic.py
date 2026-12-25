@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import re
 import statistics
+from collections.abc import Callable
 from typing import Any
 
 import jsonschema
@@ -17,6 +18,7 @@ from autoeval.evaluators.primitives import (
     DEFAULT_EDIT_TOOLS_PATTERN,
     DEFAULT_VERIFY_TOOLS_PATTERN,
     _tool_event_failed,
+    compile_schema,
     find_claim_vs_outcome,
     find_edit_without_verify,
     find_near_duplicate_retry,
@@ -418,12 +420,15 @@ def _schema_violation_findings(trace: CanonicalTrace, records: list[dict[str, An
     }
     out: list[dict[str, Any]] = []
     flagged: set[str] = set()
+    validators: dict[str, Callable[[Any], None]] = {}
     for rec in records:
         name = rec["name"]
         if name in flagged or name not in schemas or rec["parse_error"]:
             continue  # parse errors are reported by malformed_tool_args
         try:
-            jsonschema.validate(instance=rec["arguments"] or {}, schema=schemas[name])
+            if name not in validators:
+                validators[name] = compile_schema(schemas[name])
+            validators[name](rec["arguments"] or {})
         except jsonschema.ValidationError as exc:
             flagged.add(name)
             out.append(
@@ -436,7 +441,9 @@ def _schema_violation_findings(trace: CanonicalTrace, records: list[dict[str, An
                     "severity": "medium",
                 }
             )
-        except (jsonschema.SchemaError, TypeError):
+        except jsonschema.SchemaError:
+            del schemas[name]  # an invalid schema can never flag a call
+        except TypeError:
             continue
     return out
 
