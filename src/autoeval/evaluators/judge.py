@@ -150,27 +150,27 @@ def _transcript_spans(transcript: str) -> list[str]:
     The judge sees redacted placeholders, ``name(args)`` calls and the system prompt, so
     quotes of those verify; labels such as ``[step 0] USER:`` or ``[OK]`` never do.
     """
-    spans: list[str] = []
+    spans: list[list[str]] = []  # each span as its lines, joined once at the end
     for line in transcript.splitlines():
         if line.startswith("TRACE_ID: "):
             continue
         event = _EVENT_SPAN_RE.match(line)
         if event:
-            spans.extend(event.groups())
+            spans.extend([group] for group in event.groups())
             continue
         for pattern in _SPAN_PATTERNS:
             m = pattern.match(line)
             if m:
-                spans.append(m.group(1))
+                spans.append([m.group(1)])
                 break
         else:
             # Continuation of a multi-line message: keep it joined so quotes spanning the
             # line break still verify (haystacks are whitespace-normalised).
             if spans:
-                spans[-1] = f"{spans[-1]}\n{line}"
+                spans[-1].append(line)
             else:
-                spans.append(line)
-    return spans
+                spans.append([line])
+    return ["\n".join(lines) for lines in spans]
 
 
 def _trace_haystacks(trace: CanonicalTrace, transcript: str) -> list[str]:
@@ -197,11 +197,18 @@ def _trace_haystacks(trace: CanonicalTrace, transcript: str) -> list[str]:
 _MIN_QUOTE_CHARS = 3
 
 
-def quote_in_trace(quote: str, trace: CanonicalTrace, transcript: str | None = None) -> bool:
+def quote_in_trace(
+    quote: str,
+    trace: CanonicalTrace,
+    transcript: str | None = None,
+    *,
+    haystacks: list[str] | None = None,
+) -> bool:
     """Case-insensitive, whitespace-normalized substring check of a quote against the trace.
 
     Surrounding quotation marks are ignored and an ellipsis splits the quote into fragments
-    that must each appear verbatim. Empty quotes never verify.
+    that must each appear verbatim. Empty quotes never verify. Pass ``haystacks`` from
+    ``_trace_haystacks`` to check several quotes without rebuilding them.
     """
     norm = _normalize(quote).strip("\"' ")
     if not norm:
@@ -210,7 +217,8 @@ def quote_in_trace(quote: str, trace: CanonicalTrace, transcript: str | None = N
     fragments = [f for f in fragments if f]
     if not fragments or sum(len(f) for f in fragments) < _MIN_QUOTE_CHARS:
         return False
-    haystacks = _trace_haystacks(trace, transcript or format_trace_for_judge(trace))
+    if haystacks is None:
+        haystacks = _trace_haystacks(trace, transcript or format_trace_for_judge(trace))
     return all(any(frag in hay for hay in haystacks) for frag in fragments)
 
 
@@ -385,6 +393,7 @@ def _evaluate_checklist(
 
     answers: dict[str, str] = {}
     records: list[dict[str, Any]] = []
+    haystacks: list[str] | None = None
     for item in check.items:
         entry = by_id.get(item.id, {})
         raw_answer = entry.get("answer")
@@ -397,7 +406,9 @@ def _evaluate_checklist(
         elif answer == "unknown":
             note = f"unrecognized answer {raw_answer!r}"
         elif answer == "yes":
-            verified = quote_in_trace(quote, trace, transcript)
+            if haystacks is None and quote:
+                haystacks = _trace_haystacks(trace, transcript or format_trace_for_judge(trace))
+            verified = quote_in_trace(quote, trace, haystacks=haystacks)
             if not verified:
                 note = (
                     "yes answer had no evidence quote"
