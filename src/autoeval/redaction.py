@@ -26,6 +26,14 @@ class RedactionState:
         self._counters: dict[str, int] = {}
         self.replacements: int = 0
 
+    def copy(self) -> RedactionState:
+        """An independent state with the same mappings, counters and total."""
+        clone = RedactionState()
+        clone._value_to_token = dict(self._value_to_token)
+        clone._counters = dict(self._counters)
+        clone.replacements = self.replacements
+        return clone
+
     def token_for(self, label: str, raw_value: str) -> str:
         norm = raw_value.strip().lower()
         key = (label, norm)
